@@ -64,8 +64,7 @@ def is_distribution_source(rel: str) -> bool:
     p = Path(rel)
     if generated(rel) or is_test(rel) or p.suffix.lower() not in SOURCE_SUFFIXES:
         return False
-    return (rel.startswith("src/vencoverlay/") or rel.startswith("plugin/") or rel.startswith("frontend/src/")
-            or rel.startswith("packaging/") or rel.startswith("frontend/scripts/"))
+    return rel.startswith(("src/vencoverlay/", "plugin/"))
 
 
 def fmt(n: int) -> str:

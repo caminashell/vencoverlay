@@ -49,7 +49,6 @@ class OverlayState:
             "top-left", 1.0, 0.85, "#30d158", "discord", "always", "large", False, True, 280
         )
         self.people: dict[str, AnimatedParticipant] = {}
-        self.order: tuple[str, ...] = ()
         self.toasts: list[ActiveToast] = []
         self.visible_toggle = True
 
@@ -63,7 +62,6 @@ class OverlayState:
     def disconnect(self) -> None:
         self.channel = None
         self.people.clear()
-        self.order = ()
         self.toasts.clear()
 
     def apply(self, message: StateMessage | SpeakingMessage | ToastMessage) -> None:
@@ -86,7 +84,6 @@ class OverlayState:
                     person.last_spoke = now
                 people[user.id] = person
             self.people = people
-            self.order = tuple(user.id for user in message.users)
         elif isinstance(message, SpeakingMessage):
             person = self.people.get(message.id)
             if person is not None:

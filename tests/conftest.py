@@ -8,7 +8,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--frontend",
         action="store_true",
         default=False,
-        help="Allow cross-language tests using the pinned frontend toolchain.",
+        help="Allow cross-language tests using the local frontend toolchain.",
     )
     parser.addoption(
         "--graphical",

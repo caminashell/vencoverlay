@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts.frontend_artifacts import hashes, json_bytes, object_dict, read_json, require
+from scripts.artifacts import hashes, json_bytes, object_dict, read_json, require
 
 NATIVE = "dist/vencoverlay"
 METADATA = "dist/vencoverlay-native.json"
@@ -16,6 +16,7 @@ INPUTS = {
     "uv.lock",
     "scripts/prerequisites.sh",
     "scripts/native_artifacts.py",
+    "scripts/artifacts.py",
     "scripts/release_licences.py",
 }
 

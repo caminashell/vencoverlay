@@ -1,16 +1,13 @@
 # VencOverlay technical specification
 
-**Implementation baseline:** VencOverlay `0.1.0.dev1` development candidate,
-pinned Vencord `1.15.19` (`d086992fb674299a2fa05ac6432edc3a777389f3`),
-final A4 implementation, GNOME Wayland geometry correction and R1–R6 release
-engineering changes. This describes the implemented system,
-not a proposed future architecture. Live validation limitations are recorded
-in [section 12](#12-validation-and-known-limitations).
+**Implementation baseline:** source-based Vencord integration development branch,
+based on the published `0.1.0.dev1` application and plugin. Installation and
+update behaviour has been tested on Fedora 43 GNOME Wayland with Discord
+Flatpak; replacement release assembly awaits real Fedora validation.
 
 For ordinary use, see the [installation steps](../README.md#installation).
-For commands and tooling, see [development](development.md),
-[frontend development](frontend-development.md) and
-[Flatpak installation](flatpak-installation.md).
+For current commands, see [development](development.md) and
+[installation](release-installation.md).
 
 ## 1. Purpose and system boundaries
 
@@ -25,8 +22,8 @@ modify the underlying game's process or render pipeline.
 The maintained runtime is Linux GTK3/Cairo/Pango using Python 3.13+ source and
 PyGObject bindings. The plugin is TypeScript compiled as part of Vencord's
 Electron renderer and native/main-process bundles. The shipping Linux host
-executable uses Nuitka onefile. A separate verified archive supplies the custom
-Vencord distribution. Windows path handling exists, but the graphical backend
+executable uses Nuitka onefile. The installer builds Vencord locally with the
+custom plugin source. Windows path handling exists, but the graphical backend
 currently rejects non-Linux platforms.
 
 ## 2. Architecture and component relationships
@@ -92,7 +89,7 @@ thread.
 | `src/vencoverlay/image_cache.py`, `image_decode.py` | Bounded avatar retrieval, PNG/JPEG checks, GdkPixbuf decoding and frame storage |
 | `src/vencoverlay/demo.py` | Synthetic, offline runtime feed and generated images |
 | `scripts/flatpak_install.py`, `discord-with-overlay.sh` | Deployment, integrity checks, ownership and launcher supervision |
-| `build.sh`, `scripts/frontend.sh`, `scripts/frontend-build.mjs`, `scripts/frontend_artifacts.py` | Standalone and custom frontend builds, artifact verification |
+| `build.sh`, `scripts/frontend.sh`, `scripts/source-build.mjs`, `scripts/artifacts.py` | Native and local frontend builds, artifact helpers |
 
 ## 3. Runtime lifecycle and connection recovery
 
@@ -294,7 +291,8 @@ frames as membership changes, advances animations, polls avatars, synchronises
 window visibility and requests redraw only when visible and needed. GTK's
 main loop is the sole presentation owner. A full state replaces membership and
 preferences; same-channel retained members keep animation state. Disconnect and
-null channel clear people, order and notifications. Channel transitions clear
+null channel clear participants and notifications. Participant order follows the
+latest snapshot. Channel transitions clear
 prior channel data before applying the new snapshot. A manual visibility toggle
 is independent of current call state.
 
@@ -447,91 +445,30 @@ alone; compare executable hashes if verifying an upgrade.
 
 ## 10. Installation, ownership and security boundaries
 
-`install.sh`/`uninstall.sh` dispatch to `scripts/flatpak_install.py`. The
-installer is host Python 3.11+ standard library plus Bash, Flatpak, util-linux
-and OSTree. It consumes prebuilt matching artifacts, checks archive content and
-version, validates loader/ownership and performs a reviewed, locked filesystem
-transaction. The supported stable target is x86-64 `com.discordapp.Discord`.
-See [Flatpak installation](flatpak-installation.md) for precise invocation,
-compatibility checks and restoration instructions.
+### Current development installer
 
-The documented end-user installation contract requires Discord to have a
-working Vencord patch before integration. Vesktop already bundles Vencord and
-will not require a separate patch when its integration is implemented. The
-current installer targets Discord Flatpak only; the Vesktop-specific frontend
-bundles do not establish a Vesktop installation path. Installation, updates
-and removal require the target client and prior overlay to be fully stopped.
-Read-only preflight may run while the client is open. Normal `./install.sh`
-automatically selects conventional Vencord adoption or a previously managed
-integration; an unpatched Discord deployment is refused with Vencord
-installation guidance. The existing clean per-user path requires explicit
-`--patch-clean`; it and external patch paths remain advanced, live-unverified
-alternatives. Vesktop detection and installation are not implemented.
+The source-based installer manages a persistent upstream Vencord checkout under
+`$XDG_DATA_HOME/vencoverlay/source-based/Vencord` (default `~/.local/share`).
+Installation adds the plugin, installs frozen dependencies and verifies the
+production compiler configuration before building. The official Vencord CLI
+patches the selected Flatpak to load the checkout's distribution. Git and pnpm
+run as the desktop user; only the upstream installer and required system
+Flatpak override removal use sudo. The installer checks the patch reference
+and runtime visibility rather than relying on the upstream command's exit code.
 
-| Mode | Loader ownership and activation |
-|---|---|
-| Conventional Vencord adoption | Automatically selected by default; recognised two-file loader requires current user's `~/.config/Vencord/dist/patcher.js`; verifies `_app.asar` against OSTree, sandbox visibility and plugin/revision compatibility. Leaves protected ASARs and overrides untouched. |
-| Clean per-user | Explicit `--patch-clean`; writable verified original ASAR; creates managed loader and retains original by hard link. Not live-tested. |
-| Preparation only | Stages host/sandbox files and loader template; no active desktop launcher. Can complete adoption when the conventional loader is unchanged, or activate a separately verified external managed loader. |
-| Unknown/protected loader | Refusal, rather than overwrite or privilege escalation. |
+Repair reuses the existing distribution; update fast-forwards the checkout and
+rebuilds. Removal restores standard Vencord before removing the managed checkout
+and launcher. Existing foreign patches and launchers are refused. Manual updates
+are the default and disable the in-client updater. Automatic updates require
+explicit consent for a per-user Flatpak host-execution permission, which is
+revoked on removal only if granted by VencOverlay. The standard runtime is
+restored through the upstream installer. System Flatpak patching affects the
+shared deployment and can reference user-owned files; it is intended for a
+single-user desktop.
 
-Adoption renames the original Vencord runtime directory to
-`~/.config/Vencord/.vencoverlay-original-dist` on the same filesystem, preserving
-metadata. It publishes only required Discord runtime bundles and associated
-notices at the original `dist` path. The host retains the complete verified ZIP,
-standalone executable, launcher and `install-manifest.json` under
-`$XDG_DATA_HOME/vencoverlay/flatpak` (default `~/.local/share/...`). In non-adopted
-managed layouts the Discord runtime is at
-`~/.var/app/com.discordapp.Discord/data/vencoverlay/runtime/` (sandbox
-`/var/data/vencoverlay/runtime/`). The canonical desktop override is under
-`$XDG_DATA_HOME/applications/com.discordapp.Discord.desktop`.
-
-The manifest tracks mode/ownership, deployment, scope and file inventories;
-installation verifies the recorded managed contents and keeps the original
-backup across upgrades. Changed deployment, unsafe files, unknown Vencord
-revisions/downgrades and detected unrelated custom plugins block replacement.
-A missing upstream plugin requires explicit removal consent; that option is
-not a custom-plugin or version-check bypass. A pre-existing local launcher needs
-explicit replacement consent and is backed up. Normal operation does not change
-Discord settings or grant new Flatpak permissions. Ordinary publication failures
-roll back. Uninstall restores owned/adopted content and previous desktop entry,
-retaining configuration and cache. An externally owned loader must be restored
-by its owner before its runtime is removed. No crash-recovery journal exists.
-After a successful uninstall that removes a managed desktop override without
-restoring a previous local entry, a best-effort refresh resolves the Flatpak
-export symlink against the verified active deployment and calls `os.utime`
-with `follow_symlinks=False`. Only link timestamps are updated. Missing or
-invalid exports and permission errors produce a warning after transaction
-completion, never rollback or privilege escalation. This operation does not
-guarantee desktop-shell cache invalidation on every system.
-Read-only preflight and installation classify ownership as `Not installed`,
-`Prepared`, `Installed`, or `Incomplete`. Incomplete ownership or integrity
-causes refusal, not automatic repair. Explicit `--repair` supports a previously
-adopted integration in the same scope after a deployment, loader or runtime
-change. It verifies the active conventional loader and OSTree original, host
-inventory, desktop hash and original runtime backup. A changed external runtime
-must pass the normal plugin checks and match the original backup's Vencord
-revision; it is preserved by rename in a unique `.vencoverlay-recovery-dist-*`
-sibling. These source-map and revision checks are compatibility evidence, not
-cryptographic authentication of an external build. The original backup remains
-the uninstall baseline. The reviewed external inventory is checked again at
-publication and the manifest is rebound to the active deployment and loader.
-Ordinary publication failures roll back the transaction; recovery copies are
-retained on successful repair and subsequent uninstall. A prepared state can transition directly
-to adoption if the original loader fingerprint, scope, deployment and managed
-files match and the full adoption checks pass. The existing rename-based
-transaction replaces the host, backs up the original Vencord runtime, removes
-the unused prepared sandbox tree and publishes the launcher; ordinary failures
-roll these changes back together. `--adopt-existing` remains an optional
-explicit mode. The sandbox hash probe can briefly leave a Discord Flatpak
-instance listed after it returns. The installer permits a five-second grace
-period (250 ms polling) at entry and before publication for instances to exit.
-It does not exempt any instance, terminate processes or treat a failed Flatpak
-query as proof of shutdown. The final deployment and running-state checks
-remain mandatory. Preflight may run with Discord open and reports the verified
-Vencord loader only after adoption checks succeed. Version reporting shows the
-original Vencord baseline and production candidate once, with a separate
-installed version only when it differs from the original baseline.
+The old bundled-runtime installer is documented in the
+[published v0.1.0.dev1 specification](https://github.com/caminashell/vencoverlay/blob/v0.1.0.dev1/docs/technical-specification.md).
+It is not part of the current installation workflow.
 
 ### Trust and data handling
 
@@ -543,8 +480,9 @@ this port or treat local process isolation as a security guarantee. Incoming
 schemas, frame/image limits and bounded queues limit resource use but are not
 an authentication mechanism. No remote VencOverlay telemetry/service is present
 in this implementation. The normal Discord/Vencord services remain independent.
-The frontend build archive has content hashes, source and legal notices; it is
-not digitally signed. Trust the source and artifact distribution channel.
+Installation downloads and builds upstream Vencord and invokes its installer.
+Trust the source and artifact distribution channels; the release checksums
+are not digital signatures.
 
 ## 11. Build and distribution specification
 
@@ -565,134 +503,79 @@ compilation. Metadata is published last; interrupted pairs fail verification.
 Native libraries still need to be compatible. Builds for other OS/architecture targets
 are not established.
 
-`scripts/frontend.sh` manages the pinned Vencord checkout and pnpm 12.15.0 with
-Node 22+ and frozen upstream dependencies. It copies the maintained plugin into
-`src/userplugins/vencoverlay/` in the ignored workspace; changes belong in the
-maintained source. TypeScript and upstream Oxlint run without weakened rules.
-`scripts/frontend-build.mjs` invokes the upstream standalone builder with updater
-disabled, verifies minification, bundled JS/CSS, external maps and legal notices.
-`scripts/frontend_artifacts.py` validates and packages the resulting release.
-`./build.sh --frontend` builds only this archive; `--verify-frontend` verifies an
-existing archive without needing Node or the upstream checkout. The archive
-`dist/vencoverlay-vencord.zip` includes:
-
-| Area | Contents |
-|---|---|
-| `runtime/` | Discord `patcher.js`, `renderer.js`, `renderer.css`, `preload.js`; Vesktop desktop main, renderer, CSS and preload bundles; legal notices, licences, attribution and package marker |
-| `debug/` | External source maps (not installed into Discord runtime) |
-| `source/vencord-source.zip` | Corresponding pinned source, maintained plugin, wrapper and rebuild instructions |
-| `manifest.json` | Versions, exact revision, toolchain, flags, plugin hashes and per-payload SHA-256/size inventory |
-
-The verifier checks payload paths, expected files, hashes, banners, plugin and
-map consistency and licence notices. Production publication is staged and
-atomic. Neither build injects into Discord. The custom frontend disables the
-upstream updater to prevent accidental plugin replacement. The installer
-verifies the staged archive, native metadata, executable checksum, version and
-`--check-runtime` before activation, not the identity of the publisher. The probe
-initialises the same GTK backend and drawing/image adapters and constructs and
-destroys an unmapped window; it does not start a listener or load user configuration. Full release signing and dependency licence review are
-outstanding. See [frontend development](frontend-development.md) for further
-build contracts and pinned upstream references.
+`scripts/frontend.sh` manages the development checkout of upstream `main` in
+`build/vencord-dev/source`, copies the plugin and installs frozen dependencies.
+TypeScript and Oxlint run against that checkout. `./build.sh --frontend` builds
+locally without injecting Discord. `scripts/source-build.mjs` verifies upstream
+production bundling, minification, external maps and linked legal notices. The
+installer uses the same upstream build mechanism, enabling or disabling the
+updater according to the installation preference.
 
 ### Local release package contract
 
-Native builds retain the raw compiler report locally and an executable-hash-bound
-candidate licence inventory under `build/`. The `--audit-licences` release command
-combines that inventory with frontend source-map-derived npm package metadata and
-available licence notices from the pinned checkout. `--licences` optionally includes
-the resulting evidence archive in a local installation package. Its inner hashes
-and native/frontend artifact identities are verified again on archive verification.
-The manifest records `pending-human-review` (or `not-collected` without evidence).
-Unresolved component ownership, statically linked/vendored code, missing licences,
-and exact corresponding-source and relinking obligations require human review;
-neither status authorises publication. The raw compiler report is not distributed.
+`release.sh` assembles a native Fedora x86-64 installation archive containing
+`dist/vencoverlay`, its metadata, installer scripts and helpers, plugin source,
+project version metadata, installation README, GPL licence, project source ZIP,
+release manifest and `SHA256SUMS`. Vencord and its npm dependencies are not
+included. Schema 3 records the source-based integration, native build and
+assembly environments, source Git revision, dirty flag and payload hashes.
+Assembly validates the native ELF header, version and build input hashes.
+Verification checks the member paths, permissions, inventories, checksums and
+agreement between packaged plugin/installer files and corresponding project
+source without executing the archive.
 
-The collector resolves Nuitka's `sys.real_prefix` placeholder to the system Python
-base prefix for typelib ownership. `--collect-sources` constructs a separate
-candidate source archive using exact Fedora source RPM identities and the locked
-Python and npm source/package hashes. Unresolved copied native entries are refused.
-Source RPM payload digests and source identity are checked; signature trust is not
-established by these checks. The companion manifest binds to both artifact hashes
-and the audit archive, and records source/notice checksums and missing root notices.
-`--licences --sources` verifies the companion archive and includes its hash index
-and supplemental notices in the installation package. Supplemental notice files
-under `docs/licences/` are scoped to the reviewed Vencord revision and @vap/core
-version; changed identities fail collection pending a new review. The companion
-archive includes their exact contents and a source/rebuild guide.
-`--verify-sources` verifies
-against matching local evidence. This workflow never installs a source RPM or
-publishes an asset. The source collection is a candidate for manual review,
-not a determination that all corresponding-source or relinking obligations are met.
+Native builds retain the raw Nuitka report locally and a native licence inventory.
+`--audit-licences` binds candidate notices to the executable. `--collect-sources`
+retrieves matching Fedora source RPMs and locked Python source distributions;
+no Vencord or npm sources are collected. `--licences --sources` includes evidence,
+supplementary notices and the verified companion source archive index. The
+companion manifest binds sources and notices to the native evidence. Exact
+component ownership, notices, corresponding source and LGPL replacement/relink
+requirements still require review. Source RPM digest checks do not establish
+signature trust. See [development](development.md#local-release-packaging) and
+[licences](licences/third-party-source.md).
 
-
-`release.sh` invokes `scripts/release_package.py` to assemble existing native
-and frontend artifacts on a Fedora x86-64 assembly host, without an exact Fedora
-version restriction. The archive name is
-`vencoverlay-<version>-fedora-x86_64.tar.gz`. The archive is
-published locally under `dist/releases/` after verification, never uploaded by
-the script. Its fixed inventory includes both artifacts, installer scripts and
-helpers, a standalone installation README, licence, filtered working-tree
-source ZIP, release manifest and `SHA256SUMS`. Executable permissions are
-preserved by the tar format. The manifest records target, client integration,
-project and Vencord versions, source Git revision, dirty flag and payload hashes.
-`assembly_environment` records the actual host OS family, Fedora version and
-architecture. `test_baseline` records prior Discord integration testing on Fedora
-43 GNOME Wayland, not certification of the packaged executable. Fedora 44 and
-later versions are potentially compatible but not yet verified. The assembly
-host is recorded separately from the native build metadata. Archive verification
-does not require the verifier to be running Fedora or execute archive members.
-Target-side runtime compatibility checks use the installer probe.
-The verifier rejects unexpected members, paths, modes and checksum mismatches,
-validates the nested frontend archive and checks plugin/source alignment.
-Assembly also checks the native ELF header, `--version` result, executable hash
-and native input hashes against the captured source. The release manifest schema 2
-includes the recorded native build environment and checksums. These checks detect
-stale or mismatched artifacts; they are not signed attestation, a guarantee of
-target ABI compatibility or proof of publisher identity. A fresh clean-source build, licence review and live extracted-package
-installation tests are required before public publication. The source snapshot
-is filtered but must be reviewed before sharing. GitHub Releases are the
-intended distribution channel, separate from Git history. Automatic selection between Discord and Vesktop, Vesktop installation and
-automated release publishing are not implemented. The intended publication
-procedure is documented in the [development guide](development.md#publication-checklist).
+The tools produce local candidates only. A clean-source build, licence review
+and extracted-package acceptance are required before publishing. Checksums do
+not authenticate the publisher or establish target ABI compatibility.
 
 ## 12. Validation and known limitations
 
-The final A4 full validation reported 198 passing tests and 90% Python coverage.
-At the end of R3, after the GNOME geometry correction, release packaging,
-native runtime probe and installer refinement, the full Fedora run reported
-245 tests passing with no skips, 95% Python coverage and all seven validation
-gates passing. R4 subsequently added explicit repair and desktop-export refresh
-functionality, with focused tests and successful live trials. The R3 figures
-are historical. The latest full Fedora validation of the `0.1.0.dev1` candidate
-reported 269 tests passing without skips, 95% Python runtime coverage, 100%
-renderer coverage and all seven validation gates passing (including strict
-Basedpyright with no errors, warnings or notes and Vencord TypeScript/Oxlint).
+The source-based installer passed host static analysis and automated validation.
+Fedora 43 VM testing confirmed normal startup/shutdown, voice overlay operation,
+automatic updater discovery, external rebuilds in both update modes, repair
+following Flatpak reinstallation and restoration of standard Vencord. A separate
+proof of concept updated Vencord from `4dc10c5c` to `ff5810de` with the plugin
+retained. The native-only candidate was built and its two release archives
+verified on Fedora 43. The extracted package passed installation over an
+existing deployment, removal, fresh installation and live overlay operation
+with automatic updates in the Fedora VM. Manual-mode overlay operation after
+rebuilding remains to be explicitly confirmed. Final clean-tagged artifacts
+and the participant-state simplification still require runtime acceptance.
 
-On 26 November 2026, the isolated modified-library rebuild test succeeded on
-Fedora 43 x86-64 with CPython 3.14.10, Nuitka 4.3.5, PyGObject 3.58.1 and
-Pycairo 1.29.2. Both modified C extensions emitted their diagnostic markers
-in the rebuilt onefile executable, and `--check-runtime` passed. See the
-[verified rebuild procedure](development.md#rebuilding-with-modified-dependencies).
-The final production archives must still be built from the reviewed clean
-commit and tested independently; the modified executable is not a release asset.
+The published bundled-runtime release's historical validation and acceptance
+records are retained in the [v0.1.0.dev1 specification](https://github.com/caminashell/vencoverlay/blob/v0.1.0.dev1/docs/technical-specification.md)
+and [engineering case study](case-study.md).
 
-| Area | Evidence / remaining work |
+On 26 November 2026, modified PyGObject and Pycairo C extensions both emitted
+observable diagnostic markers in the rebuilt onefile executable, and
+`--check-runtime` passed. See the [rebuild procedure](development.md#rebuilding-with-modified-dependencies).
+Individual Fedora RPM rebuilds have not been tested.
+
+| Area | Remaining limitations |
 |---|---|
-| Voice overlay and settings | Live Fedora GNOME Wayland voice membership, avatars, speaking/mute/deafen, notifications, styles, settings and reconnection passed before geometry correction. |
-| Installation | Extracted release archive verified and used for upgrade, removal, original Vencord restoration and clean adoption on one Fedora computer; repair and installation succeeded on the second computer. Preparation-only conversion is covered by installer tests. |
-| Window integration | Fullscreen and input interaction passed before correction; top-bar fix confirmed on second machine; full post-fix regression and alternate scaling/monitor layouts remain unverified. |
-| Launcher restoration | Original desktop export intact but GNOME icon intermittently missing after removal. Verified symlink timestamp refresh restored icon in live testing; permission-denied refresh remains best-effort. |
-| Webcam and screen share | Simulated capture/validation tests; live webcam test deferred; screen/window-share video not implemented. |
-| Other targets | Native X11 and Layer Shell implemented; alternate compositors/distributions, Vesktop live deployment, clean per-user and external system patching remain unverified; Windows backend absent. |
-| Recovery | Socket recovery supported; explicit same-revision adopted-runtime repair succeeded after Discord reinstallation and Vencord replacement on the second computer. No independent process crash restart, automatic Flatpak repatch or installation crash journal. One isolated startup anomaly after an upgrade was not reproduced. |
-| Security and release | Loopback trust only, no peer authentication or signature; exact dependency source collection and modified Python extension rebuild verified locally. Final packaged notice/source review, clean-source release build and extracted-package verification remain required. |
+| Window integration | Alternate scaling, monitor layouts and desktop sessions remain unverified. |
+| Webcam and screen share | Simulated tests only for camera capture; live webcam capture deferred; stream video not implemented. |
+| Other targets | Native Discord, Vesktop, per-user Flatpak, other distributions and Windows remain unvalidated; Windows backend absent. |
+| Recovery | Explicit repair is supported; no independent crash restart, automatic Flatpak repatch or installation crash journal. |
+| Security and release | Loopback trust only; no peer authentication or signatures. Final build-specific notice/source review and tagged release acceptance remain required. |
 
 The original A4 30-second samples of both Nuitka processes measured average CPU
 1.53% idle, 13.70% with eight voice participants and 6.95% during fullscreen
 voice use, with average PSS around 67 MiB. These are percentages of one logical
 CPU, not controlled benchmarks; they exclude webcam, Discord and compositor
 costs and do not establish long-term memory behaviour. Full measurements and
-limitations are recorded in [frontend development](frontend-development.md).
+limitations are recorded in [historical frontend development](https://github.com/caminashell/vencoverlay/blob/v0.1.0.dev1/docs/frontend-development.md).
 
 Maintain this specification alongside changes to the protocol, backend,
 installer, settings and builds. Distinguish simulated tests, observed live

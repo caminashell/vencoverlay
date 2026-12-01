@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from scripts import native_artifacts, release_licences, release_sources
-from scripts.frontend_artifacts import (
+from scripts.artifacts import (
     hashes,
     json_bytes,
     object_dict,
@@ -23,9 +23,6 @@ from scripts.frontend_artifacts import (
     require,
     sha256,
     string,
-)
-from scripts.frontend_artifacts import (
-    verify as verify_frontend,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,7 +35,10 @@ TEST_BASELINE = {
     "scope": "Prior Discord integration testing, not certification of this archive",
 }
 NATIVE = "dist/vencoverlay"
-FRONTEND = "dist/vencoverlay-vencord.zip"
+PLUGIN = {
+    f"plugin/vencoverlay/{name}.ts"
+    for name in ("index", "native", "protocol", "settings", "voice", "webcam")
+}
 SOURCE = "source/vencoverlay-source.zip"
 MANIFEST = "release-manifest.json"
 SUMS = "SHA256SUMS"
@@ -46,14 +46,19 @@ SOURCE_INDEX = "licenses/source-asset.json"
 SOURCE_NOTICES = "licenses/source-notices.zip"
 OPTIONAL = {release_licences.PACKAGE_AUDIT, SOURCE_INDEX, SOURCE_NOTICES}
 EXECUTABLES = {"install.sh", "uninstall.sh", "scripts/discord-with-overlay.sh", NATIVE}
-INPUTS = EXECUTABLES | {
-    FRONTEND,
-    native_artifacts.METADATA,
-    "scripts/native_artifacts.py",
-    "LICENSE",
-    "scripts/flatpak_install.py",
-    "scripts/frontend_artifacts.py",
-}
+INPUTS = (
+    EXECUTABLES
+    | PLUGIN
+    | {
+        "pyproject.toml",
+        "scripts/source-build.mjs",
+        native_artifacts.METADATA,
+        "scripts/native_artifacts.py",
+        "LICENSE",
+        "scripts/flatpak_install.py",
+        "scripts/artifacts.py",
+    }
+)
 PAYLOAD = INPUTS | {"README.md", SOURCE}
 MAX_MEMBER = 128 * 1024 * 1024
 SOURCE_ROOTS = {
@@ -218,7 +223,7 @@ def checksum_text(files: dict[str, bytes]) -> bytes:
     return "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(files.items())).encode()
 
 
-def check_sources(files: dict[str, bytes], version: str, frontend: dict[str, object]) -> None:
+def check_sources(files: dict[str, bytes], version: str) -> None:
     with zipfile.ZipFile(io.BytesIO(files[SOURCE])) as archive:
         names = archive.namelist()
         require(
@@ -237,12 +242,12 @@ def check_sources(files: dict[str, bytes], version: str, frontend: dict[str, obj
             "scripts/release_package.py",
             "scripts/prerequisites.sh",
             "scripts/frontend.sh",
-            "scripts/frontend-build.mjs",
+            "scripts/source-build.mjs",
             "docs/release-installation.md",
             "setup.sh",
             "validate.sh",
             "version.sh",
-        } | (INPUTS - {NATIVE, FRONTEND, native_artifacts.METADATA})
+        } | (INPUTS - {NATIVE, native_artifacts.METADATA})
         require(required <= set(names), "Incomplete project source archive")
         require(
             project_version(archive.read("pyproject.toml")) == version, "Source version mismatch"
@@ -251,7 +256,7 @@ def check_sources(files: dict[str, bytes], version: str, frontend: dict[str, obj
             archive.read("docs/release-installation.md") == files["README.md"],
             "Installation guide changed during assembly",
         )
-        for name in INPUTS - {NATIVE, FRONTEND, native_artifacts.METADATA}:
+        for name in INPUTS - {NATIVE, native_artifacts.METADATA}:
             require(
                 archive.read(name) == files[name], f"Packaged installer/source mismatch: {name}"
             )
@@ -263,11 +268,6 @@ def check_sources(files: dict[str, bytes], version: str, frontend: dict[str, obj
             == native_artifacts.input_hashes({name: archive.read(name) for name in names}),
             "Native executable built from different source inputs; rebuild with ./build.sh",
         )
-        for name, digest in object_dict(frontend["plugin_sha256"]).items():
-            require(
-                sha256(archive.read(f"plugin/vencoverlay/{name}")) == digest,
-                f"Frontend built from different plugin source: {name}",
-            )
 
 
 def verify_payload(files: dict[str, bytes], prefix: str) -> None:
@@ -295,11 +295,11 @@ def verify_payload(files: dict[str, bytes], prefix: str) -> None:
         "Invalid release version",
     )
     require(
-        manifest["schema"] == 2
+        manifest["schema"] == 3
         and manifest["product"] == "VencOverlay"
         and manifest["target"] == TARGET
         and prefix == package_name(version)
-        and manifest["client"] == "discord-flatpak-vencord-adoption",
+        and manifest["client"] == "discord-flatpak-source-based",
         "Invalid release identity",
     )
     require(
@@ -319,27 +319,13 @@ def verify_payload(files: dict[str, bytes], prefix: str) -> None:
     require(
         manifest["native_build"] == native["build_environment"], "Native build environment mismatch"
     )
-    with tempfile.TemporaryDirectory(prefix="vencoverlay-release-verify-") as tmp:
-        path = Path(tmp) / "vencoverlay-vencord.zip"
-        path.write_bytes(files[FRONTEND])
-        verify_frontend(path)
-    with zipfile.ZipFile(io.BytesIO(files[FRONTEND])) as archive:
-        frontend = read_json(archive.read("manifest.json"))
-    require(
-        frontend["version"] == version
-        and frontend["vencord_version"] == manifest["vencord_version"]
-        and frontend["vencord_revision"] == manifest["vencord_revision"],
-        "Frontend version mismatch",
-    )
-    check_sources(files, version, frontend)
+    check_sources(files, version)
     if release_licences.PACKAGE_AUDIT in files:
         require(
             manifest.get("licence_review") == release_licences.REVIEW,
             "Invalid licence review status",
         )
-        release_licences.verify_evidence(
-            files[release_licences.PACKAGE_AUDIT], files[NATIVE], files[FRONTEND]
-        )
+        release_licences.verify_evidence(files[release_licences.PACKAGE_AUDIT], files[NATIVE])
     else:
         require(
             manifest.get("licence_review") in {None, "not-collected"}, "Missing licence evidence"
@@ -398,11 +384,9 @@ def package(
         )
     files["README.md"] = read_file(root, "docs/release-installation.md")
     files[SOURCE], revision, dirty = source_archive(root)
-    with zipfile.ZipFile(io.BytesIO(files[FRONTEND])) as archive:
-        frontend = read_json(archive.read("manifest.json"))
     if licences:
         evidence = read_file(root, release_licences.AUDIT)
-        release_licences.verify_evidence(evidence, files[NATIVE], files[FRONTEND])
+        release_licences.verify_evidence(evidence, files[NATIVE])
         files[release_licences.PACKAGE_AUDIT] = evidence
     if sources:
         require(licences, "Use --licences with --sources")
@@ -431,7 +415,7 @@ def package(
             "Source notice archive differs from companion source asset",
         )
     manifest = {
-        "schema": 2,
+        "schema": 3,
         "licence_review": release_licences.REVIEW if licences else "not-collected",
         "native_build": native["build_environment"],
         "product": "VencOverlay",
@@ -439,11 +423,9 @@ def package(
         "target": TARGET,
         "assembly_environment": environment,
         "test_baseline": TEST_BASELINE,
-        "client": "discord-flatpak-vencord-adoption",
+        "client": "discord-flatpak-source-based",
         "source_revision": revision,
         "source_dirty": dirty,
-        "vencord_version": frontend["vencord_version"],
-        "vencord_revision": frontend["vencord_revision"],
         "files": hashes(files),
     }
     files[MANIFEST] = json_bytes(manifest)

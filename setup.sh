@@ -5,11 +5,11 @@ source scripts/prerequisites.sh
 mode=${1:-install}
 [[ $# -le 1 ]] || die 'Expected at most one argument'
 case "$mode" in
-    -h|--help) printf '%s\n' 'Usage: ./setup.sh [--check | --report | --frontend]' 'Default: offer missing Fedora RPMs, then synchronise Python dependencies.' '--check: check readiness without installation.' '--report: detailed read-only diagnostics.' '--frontend: synchronise Python and set up pinned Vencord dependencies (network access).'; exit 0;;
+    -h|--help) printf '%s\n' 'Usage: ./setup.sh [--check | --report | --frontend]' 'Default: offer missing Fedora RPMs, then synchronise Python dependencies.' '--check: check readiness without installation.' '--report: detailed read-only diagnostics.' '--frontend: synchronise Python and set up upstream Vencord dependencies (network access).'; exit 0;;
     install|--check|--report|--frontend) ;;
     *) die "Unknown option: $mode";;
 esac
-[[ -f pyproject.toml ]] || die 'Missing pyproject.toml; apply A1.1 first.'
+[[ -f pyproject.toml ]] || die 'Missing pyproject.toml.'
 [[ -z ${VIRTUAL_ENV:-} ]] || die 'Deactivate the virtual environment first.'
 export UV_PROJECT_ENVIRONMENT="$PWD/.venv"
 if [[ "$mode" == --check || "$mode" == --report ]]; then

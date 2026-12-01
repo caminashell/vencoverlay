@@ -10,7 +10,7 @@ Usage: ./validate.sh [--coverage] [--graphical] [--frontend]
   --coverage   Report Python test coverage (no minimum yet).
   --graphical  Permit graphical tests (requires a suitable desktop).
   --help       Show help.
-  --frontend   Also validate plugin against the pinned Vencord checkout.
+  --frontend   Also validate plugin against the local Vencord checkout.
 No dependencies are installed.
 HELP
 }
@@ -58,18 +58,13 @@ check_shell() {
     done
     return "$result"
 }
-paths=(tests)
-[[ ! -d src ]] || paths+=(src)
-[[ ! -d scripts ]] || paths+=(scripts)
+paths=(src scripts tests)
 runner=(uv run --locked --no-sync --offline)
 pytest_args=(--tb=short -q)
 if [[ $graphical == true ]]; then pytest_args+=(--graphical); fi
 if [[ $frontend == true ]]; then pytest_args+=(--frontend); fi
 if [[ $coverage == true ]]; then
-    if [[ -d src ]]; then pytest_args+=(--cov=src --cov-report=term-missing); else
-        pytest_args+=(--cov=tests --cov-report=term-missing)
-        warn 'Coverage measures test infrastructure only; application package not yet present.'
-    fi
+    pytest_args+=(--cov=src --cov-report=term-missing)
 fi
 run_check 'Shell syntax' check_shell
 run_check 'Ruff linting' "${runner[@]}" ruff check "${paths[@]}"

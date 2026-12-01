@@ -250,7 +250,13 @@ def test_discord_name_preferences(names: str) -> None:
 def test_participant_selection_respects_animation_and_camera_preferences() -> None:
     state = sample_state("mac")
     state.people["a"].alpha = 0.0
-    state.order = ("c", "missing", "b", "a")
+    state.apply(
+        StateMessage(
+            state.channel,
+            tuple(state.people[uid].data for uid in ("c", "b", "a")),
+            state.preferences,
+        )
+    )
     renderer = OverlayRenderer(
         Configuration(), state, lambda _: None, lambda _: None, native=fake_drawing(RecordingText())
     )

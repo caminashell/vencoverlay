@@ -13,16 +13,15 @@ from importlib.metadata import distribution
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
 
-from scripts.frontend_artifacts import (
+from scripts.artifacts import (
     hashes,
     json_bytes,
-    object_list,
+    object_dict,
     read_archive,
     read_json,
     require,
     sha256,
     string,
-    verify,
 )
 
 NATIVE_EVIDENCE = "build/native-licences.zip"
@@ -196,109 +195,18 @@ def collect_native(report: Path, binary: Path, output: Path) -> None:
     write_atomic(output, zip_bytes(files))
 
 
-def frontend_roots(frontend: dict[str, bytes]) -> set[str]:
-    roots: set[str] = set()
-    for name, data in frontend.items():
-        if not name.startswith("debug/") or not name.endswith(".map"):
-            continue
-        for raw in object_list(read_json(data)["sources"]):
-            source = string(raw)
-            if "node_modules/" not in source:
-                continue
-            parts = source.split("/")
-            require(
-                parts[:3] == ["..", "node_modules", ".pnpm"],
-                f"Review dependency path: {source}",
-            )
-            require(
-                len(parts) >= 7 and parts[4] == "node_modules", f"Review dependency path: {source}"
-            )
-            end = 7 if parts[5].startswith("@") else 6
-            require(
-                len(parts) > end and all(p not in {"", ".", ".."} for p in parts[1:]),
-                "Unsafe dependency path",
-            )
-            roots.add("/".join(parts[1:end]))
-    return roots
-
-
-def collect_frontend(frontend: dict[str, bytes], checkout: Path, files: dict[str, bytes]) -> None:
-    packages: dict[str, object] = {}
-    # Verify the lockfile of the checkout providing the candidate notices.
-    with zipfile.ZipFile(io.BytesIO(frontend["source/vencord-source.zip"])) as source:
-        require(
-            source.read("pnpm-lock.yaml") == (checkout / "pnpm-lock.yaml").read_bytes(),
-            "Frontend licence checkout lockfile differs from bundled source",
-        )
-    roots = frontend_roots(frontend)
-    # Check the mapped dependency sources, not merely the declared package version.
-    for name, data in frontend.items():
-        if not name.startswith("debug/") or not name.endswith(".map"):
-            continue
-        mapping = read_json(data)
-        for raw, content in zip(
-            object_list(mapping["sources"]), object_list(mapping["sourcesContent"]), strict=True
-        ):
-            source_path = string(raw)
-            if not source_path.startswith("../node_modules/"):
-                continue
-            relative = source_path.removeprefix("../")
-            require(
-                any(relative.startswith(root + "/") for root in roots),
-                "Unrecognised mapped dependency",
-            )
-            path = (checkout / relative).resolve()
-            require(path.is_relative_to(checkout.resolve()), "Mapped source outside checkout")
-            require(
-                path.read_bytes().decode("utf-8").replace("\r\n", "\n")
-                == string(content).replace("\r\n", "\n"),
-                f"Mapped dependency changed: {relative}",
-            )
-    for root in sorted(roots):
-        directory = (checkout / root).resolve()
-        require(directory.is_relative_to(checkout.resolve()), "Dependency outside managed checkout")
-        metadata = read_json((directory / "package.json").read_bytes())
-        name = string(metadata["name"])
-        version = string(metadata["version"])
-        prefix = f"frontend/npm/{safe_name(name.replace('/', '+'))}-{safe_name(version)}"
-        for path in directory.iterdir():
-            if notice_name(path.name):
-                add_notice(files, prefix, path)
-        packages[root] = {
-            "name": name,
-            "version": version,
-            "licence": metadata.get("license"),
-            "repository": metadata.get("repository"),
-            "licence_files": sorted(n for n in files if n.startswith(prefix + "/")),
-        }
-    for name, data in frontend.items():
-        if name.startswith("runtime/") and (
-            name.endswith(".LEGAL.txt")
-            or notice_name(PurePosixPath(name).name)
-            or name.endswith("ATTRIBUTION.txt")
-        ):
-            files[f"frontend/{name}"] = data
-    files["frontend/inventory.json"] = json_bytes(
-        {
-            "mapped_npm_packages": packages,
-            "review": REVIEW,
-            "limitations": (
-                "Review vendored source, generated code " + "and all legal notices separately."
-            ),
-        }
-    )
-
-
-def verify_evidence(data: bytes, binary: bytes, frontend: bytes) -> None:
+def verify_evidence(data: bytes, binary: bytes) -> None:
     files = zip_files(data)
     manifest = read_json(files.pop("inventory.json"))
     require(manifest.get("review") == REVIEW, "Invalid licence evidence status")
     require(manifest.get("native_sha256") == sha256(binary), "Stale native licence evidence")
-    require(manifest.get("frontend_sha256") == sha256(frontend), "Stale frontend licence evidence")
     require(manifest.get("files") == hashes(files), "Licence evidence checksum mismatch")
     require(
-        {"native/inventory.json", "frontend/inventory.json", "THIRD-PARTY-NOTICES.md"}
-        <= set(files),
+        all(n.startswith("native/") or n == "THIRD-PARTY-NOTICES.md" for n in files),
+        "Unexpected non-native licence evidence",
+    )
+    require(
+        {"native/inventory.json", "THIRD-PARTY-NOTICES.md"} <= set(files),
         "Incomplete licence evidence",
     )
     require(
@@ -307,11 +215,71 @@ def verify_evidence(data: bytes, binary: bytes, frontend: bytes) -> None:
     )
 
 
+def third_party_notices(native: dict[str, object]) -> bytes:
+    lines = [
+        "# Third-party notices and corresponding source",
+        "",
+        "VencOverlay includes native components under their respective licences. "
+        "Vencord and its frontend dependencies are built locally, not bundled.",
+        "",
+        "## Python components and build runtime",
+        "",
+    ]
+    for name, raw in sorted(object_dict(native["python_packages"]).items()):
+        component = object_dict(raw)
+        declared = component.get("licence_expression") or component.get("declared_licence")
+        licence = (
+            " ".join(line.strip() for line in declared.strip().splitlines()[:2]).strip()
+            if isinstance(declared, str) and declared.strip()
+            else "See corresponding source notices"
+        )
+        lines.append(f"- {name} {component['version']}: {licence}")
+    lines.extend(
+        [
+            "",
+            "Nuitka's runtime exception accompanies its licence in native/python/Nuitka/.",
+            "Full Python licence metadata and notice paths are in native/inventory.json. "
+            "For releases with companion sources, additional notices "
+            "are in licenses/source-notices.zip.",
+            "",
+            "## Fedora native components",
+            "",
+            "The following licence expressions are Fedora package metadata, not a claim "
+            "that every licence applies to every bundled file.",
+            "",
+        ]
+    )
+    for name, raw in sorted(object_dict(native["rpm_packages"]).items()):
+        metadata = object_dict(raw).get("rpm_metadata")
+        licence = string(metadata).splitlines()[0] if metadata else "Unresolved licence metadata"
+        lines.append(f"- {name}: {licence}")
+    lines.extend(
+        [
+            "",
+            "The original collected licence texts are under native/rpm/ and native/python/. "
+            "See native/inventory.json for component identities, "
+            "source RPM names and notice paths.",
+            "",
+            "## Source and modification",
+            "",
+            "Obtain the matching third-party source archive alongside the installation archive "
+            "at https://github.com/caminashell/vencoverlay/releases. Its exact filename and "
+            "checksum are in licenses/source-asset.json in the installation archive.",
+            "The project source and build instructions are in source/vencoverlay-source.zip; "
+            "see docs/development.md for rebuilding with modified dependencies. "
+            "You may modify the libraries and debug those modifications under their licences.",
+            "",
+            "These notices do not certify compliance. Publication requires review of exact "
+            "corresponding sources, licence texts and applicable "
+            "replacement or rebuild requirements.",
+            "",
+        ]
+    )
+    return "\n".join(lines).encode()
+
+
 def audit(root: Path) -> Path:
     binary = (root / "dist/vencoverlay").read_bytes()
-    frontend_path = root / "dist/vencoverlay-vencord.zip"
-    verify(frontend_path)
-    frontend = frontend_path.read_bytes()
     files = zip_files((root / NATIVE_EVIDENCE).read_bytes())
     native = read_json(files["native/inventory.json"])
     require(native.get("executable_sha256") == sha256(binary), "Stale native evidence; rebuild")
@@ -319,26 +287,16 @@ def audit(root: Path) -> Path:
         native.get("report_sha256") == sha256((root / "build/compilation-report.xml").read_bytes()),
         "Stale compilation report; rebuild",
     )
-    collect_frontend(zip_files(frontend), root / "build/vencord-dev/source", files)
-    files["THIRD-PARTY-NOTICES.md"] = (
-        "# Third-party licence evidence\n\n"
-        + "This inventory and the collected notices are candidates for review, not a completed "
-        + "redistribution audit. See native/inventory.json and frontend/inventory.json for "
-        + "component identities, RPM source names and unresolved entries.\n\n"
-        + "Before publication, resolve missing notices, vendored sources, exact corresponding "
-        + "source availability and any LGPL relinking or replacement requirements. "
-        + "The Nuitka compiler is used with the runtime exception; inspect the included notice.\n"
-    ).encode()
+    files["THIRD-PARTY-NOTICES.md"] = third_party_notices(native)
     files["inventory.json"] = json_bytes(
         {
             "review": REVIEW,
             "native_sha256": sha256(binary),
-            "frontend_sha256": sha256(frontend),
             "files": hashes(files),
         }
     )
     data = zip_bytes(files)
-    verify_evidence(data, binary, frontend)
+    verify_evidence(data, binary)
     output = root / AUDIT
     write_atomic(output, data)
     print(f"Licence evidence: {output}")

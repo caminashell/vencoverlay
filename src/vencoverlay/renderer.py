@@ -212,7 +212,7 @@ class OverlayRenderer:
         self.native = native if native is not None else DrawingAPI.load()
 
     def participants(self) -> tuple[list[AnimatedParticipant], list[AnimatedParticipant]]:
-        ordered = [self.state.people[i] for i in self.state.order if i in self.state.people]
+        ordered = self.state.people.values()
         people = [p for p in ordered if p.alpha > 0.01]
         cams = [p for p in ordered if p.data.video and self.state.preferences.show_webcams]
         return people, cams

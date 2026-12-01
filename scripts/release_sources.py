@@ -1,7 +1,6 @@
 """Collect exact third-party source candidates; never authorise publication."""
 
 import argparse
-import base64
 import hashlib
 import io
 import os
@@ -16,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from scripts import release_licences as licences
-from scripts.frontend_artifacts import (
+from scripts.artifacts import (
     json_bytes,
     object_dict,
     object_list,
@@ -33,8 +32,6 @@ MAX_FILE = 512 * 1024 * 1024
 HOSTS = {
     "kojipkgs.fedoraproject.org",
     "files.pythonhosted.org",
-    "registry.npmjs.org",
-    "codeload.github.com",
 }
 
 
@@ -136,81 +133,6 @@ def python_sources(lock: bytes, native: dict[str, object]) -> dict[str, tuple[st
     return result
 
 
-def npm_sources(lock: str, frontend: dict[str, object]) -> dict[str, tuple[str, str]]:
-    result: dict[str, tuple[str, str]] = {}
-    for root, raw in object_dict(frontend["mapped_npm_packages"]).items():
-        info = object_dict(raw)
-        name, version = string(info["name"]), string(info["version"])
-        key = f"{name}@{version}"
-        if name == "gifenc" and "gifenc@https+++codeload.github.com+" in root:
-            match = re.search(r"\+([a-f0-9]{40})/node_modules/gifenc$", root)
-            require(match is not None, "Missing gifenc Git revision")
-            assert match is not None
-            url = f"https://codeload.github.com/mattdesl/gifenc/tar.gz/{match[1]}"
-            key = f"gifenc@{url}"
-        else:
-            url = f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz"
-        match = re.search(
-            r"(?m)^  ['\"]?"
-            + re.escape(key)
-            + r"['\"]?:\n"
-            + r"    resolution: \{[^\n]*?integrity: sha512-([A-Za-z0-9+/=]+)",
-            lock,
-        )
-        require(match is not None, f"Missing exact pnpm integrity: {key}")
-        assert match is not None
-        require(len(base64.b64decode(match[1], validate=True)) == 64, "Invalid pnpm SHA-512")
-        filename = licences.safe_name(name.replace("/", "+") + "-" + version + ".tgz")
-        result[filename] = (url, match[1])
-    return result
-
-
-# Additional preferred source trees for the reviewed frontend package versions.
-# Keep the lockfile-verified npm packages as well. A version change needs review.
-UPSTREAM_PINS = {
-    "@vap+core-0.0.12.tgz": (
-        "Vap0r1ze/vapcord",
-        "264a6b4f8f88f3bfaa892de4a8b6c2745976039e",
-    ),
-    "fflate-0.8.3.tgz": (
-        "101arrowz/fflate",
-        "dcb3714a6c25db3a2748641019c5277413d09714",
-    ),
-}
-
-
-def upstream_sources(npm: set[str]) -> dict[str, tuple[str, str]]:
-    result: dict[str, tuple[str, str]] = {}
-    for package, (repository, revision) in UPSTREAM_PINS.items():
-        prefix = package.rsplit("-", 1)[0] + "-"
-        matching = {name for name in npm if name.startswith(prefix)}
-        if not matching:
-            continue
-        require(matching == {package}, f"Review upstream source pin: {prefix}")
-        root = repository.split("/")[-1] + "-" + revision
-        filename = package.removesuffix(".tgz") + "-" + revision + ".tar.gz"
-        url = f"https://codeload.github.com/{repository}/tar.gz/{revision}"
-        result[filename] = (url, root)
-    return result
-
-
-def verify_upstream_tree(path: Path, root: str) -> None:
-    """Check the pinned archive layout and presence of editable TypeScript."""
-    has_source = False
-    with tarfile.open(path, "r:gz") as archive:
-        for member in archive:
-            parts = PurePosixPath(member.name).parts
-            require(
-                bool(parts) and parts[0] == root and ".." not in parts,
-                f"Unexpected upstream archive root: {path.name}",
-            )
-            if member.isfile() and member.size > 0:
-                name = parts[-1]
-                if name.endswith(".ts") and not name.endswith(".d.ts"):
-                    has_source = True
-    require(has_source, f"Missing upstream TypeScript source: {path.name}")
-
-
 def archive_notices(path: Path, prefix: str) -> dict[str, bytes]:
     """Read notices without extracting or running third-party code."""
     files: dict[str, bytes] = {}
@@ -230,52 +152,16 @@ def archive_notices(path: Path, prefix: str) -> dict[str, bytes]:
     return files
 
 
-# Supplemental notices reviewed against the pinned Vencord source and npm metadata.
-# A future upstream pin or @vap/core version requires a fresh notice review.
-REVIEWED_VENCORD = "d086992fb674299a2fa05ac6432edc3a777389f3"
-SUPPLEMENTAL_NOTICES = {
-    "notices/npm/@vap+core-0.0.12.tgz/LICENSE": "vap-core-0.0.12-MIT.txt",
-    "notices/vendored/discord-intl-MIT.txt": "discord-intl-MIT.txt",
-    "notices/vendored/apng-canvas-MIT.txt": "apng-canvas-MIT.txt",
-    "notices/vendored/crxToZip-MPL-2.0.txt": "crxToZip-MPL-2.0.txt",
-    "notices/THIRD-PARTY-SOURCE.md": "third-party-source.md",
-}
-
-
-def supplemental_notices(
-    root: Path, revision: str, npm: dict[str, tuple[str, str]]
-) -> dict[str, bytes]:
-    require(revision == REVIEWED_VENCORD, "Review supplemental notices for this Vencord pin")
-    require("@vap+core-0.0.12.tgz" in npm, "Review the @vap/core notice for this npm inventory")
-    result: dict[str, bytes] = {}
-    for member, filename in SUPPLEMENTAL_NOTICES.items():
-        path = root / "docs/licences" / filename
-        require(path.is_file() and not path.is_symlink(), f"Missing reviewed notice: {filename}")
-        data = path.read_bytes()
-        require(0 < len(data) <= 1024 * 1024, f"Invalid reviewed notice: {filename}")
-        result[member] = data
-    return result
-
-
 def collect(root: Path) -> Path:
     evidence = (root / licences.AUDIT).read_bytes()
     binary = (root / "dist/vencoverlay").read_bytes()
-    frontend_bytes = (root / "dist/vencoverlay-vencord.zip").read_bytes()
-    licences.verify_evidence(evidence, binary, frontend_bytes)
+    licences.verify_evidence(evidence, binary)
     files = licences.zip_files(evidence)
     native = read_json(files["native/inventory.json"])
-    frontend = read_json(files["frontend/inventory.json"])
     rpms = rpm_sources(native)
     python = python_sources((root / "uv.lock").read_bytes(), native)
-    with zipfile.ZipFile(io.BytesIO(frontend_bytes)) as archive:
-        manifest = read_json(archive.read("manifest.json"))
-        version = string(manifest["version"])
-        revision = string(manifest["vencord_revision"])
-        with zipfile.ZipFile(io.BytesIO(archive.read("source/vencord-source.zip"))) as source:
-            npm = npm_sources(source.read("pnpm-lock.yaml").decode(), frontend)
-            # Full Apache text already carried by the pinned upstream source.
-            apache = source.read("src/api/DataStore/LICENSE")
-    supplemental = supplemental_notices(root, revision, npm)
+    project = object_dict(tomllib.loads((root / "pyproject.toml").read_text())["project"])
+    version = string(project["version"])
     name = f"vencoverlay-{licences.safe_name(version)}-third-party-source.tar.gz"
     output = root / "dist/releases"
     require(not output.is_symlink() and not output.parent.is_symlink(), "Unsafe output directory")
@@ -286,7 +172,7 @@ def collect(root: Path) -> Path:
         stage = Path(tmp)
         downloads: dict[str, Path] = {}
         origins: dict[str, str] = {}
-        notices: dict[str, bytes] = {"notices/vendored/Apache-2.0.txt": apache}
+        notices: dict[str, bytes] = {}
         for filename in sorted(rpms):
             path = stage / filename
             url = rpm_url(filename)
@@ -295,45 +181,19 @@ def collect(root: Path) -> Path:
             verify_rpm(path)
             downloads[f"rpm/{filename}"] = path
             origins[f"rpm/{filename}"] = url
-        for group, plan in (("python", python), ("npm", npm)):
-            for filename, (url, expected) in sorted(plan.items()):
-                path = stage / filename
-                print(f"Collecting {filename}", flush=True)
-                download(url, path)
-                if group == "python":
-                    actual = file_hash(path)
-                else:
-                    with path.open("rb") as stream:
-                        digest = hashlib.file_digest(stream, "sha512").digest()
-                        actual = base64.b64encode(digest).decode()
-                require(actual == expected, f"Locked source checksum mismatch: {filename}")
-                member = f"{group}/{filename}"
-                downloads[member] = path
-                origins[member] = url
-                notices.update(archive_notices(path, f"notices/{group}/{filename}"))
-        for filename, (url, archive_root) in sorted(upstream_sources(set(npm)).items()):
+        for filename, (url, expected) in sorted(python.items()):
             path = stage / filename
             print(f"Collecting {filename}", flush=True)
             download(url, path)
-            verify_upstream_tree(path, archive_root)
-            member = f"upstream/{filename}"
+            require(file_hash(path) == expected, f"Locked source checksum mismatch: {filename}")
+            member = f"python/{filename}"
             downloads[member] = path
             origins[member] = url
-            original = archive_notices(path, f"notices/{member}")
-            require(bool(original), f"Missing upstream root notice: {filename}")
-            notices.update(original)
-        # Retain original archive notices if present; never overwrite different text.
-        for member, data in supplemental.items():
-            require(
-                member not in notices or notices[member] == data,
-                f"Conflicting reviewed notice: {member}",
-            )
-            notices[member] = data
-        # Candidate evidence remains unchanged; source notices include reviewed additions.
+            notices.update(archive_notices(path, f"notices/{member}"))
         missing_notices = sorted(
             member
             for member in downloads
-            if member.startswith(("python/", "npm/", "upstream/"))
+            if member.startswith("python/")
             and not any(n.startswith(f"notices/{member}/") for n in notices)
         )
         records = {
@@ -345,7 +205,6 @@ def collect(root: Path) -> Path:
             "review": licences.REVIEW,
             "evidence_sha256": sha256(evidence),
             "native_sha256": sha256(binary),
-            "frontend_sha256": sha256(frontend_bytes),
             "downloads": records,
             "notices": {n: sha256(d) for n, d in notices.items()},
             "missing_source_notices": missing_notices,
@@ -421,15 +280,14 @@ def verify(path: Path, evidence: bytes) -> dict[str, object]:
     require(
         manifest["review"] == licences.REVIEW
         and manifest["evidence_sha256"] == sha256(evidence)
-        and manifest["native_sha256"] == evidence_manifest["native_sha256"]
-        and manifest["frontend_sha256"] == evidence_manifest["frontend_sha256"],
+        and manifest["native_sha256"] == evidence_manifest["native_sha256"],
         "Stale source evidence",
     )
     downloads = object_dict(manifest["downloads"])
     notices = object_dict(manifest["notices"])
     require(
         set(records) == set(downloads) | set(notices) | {"source-manifest.json"}
-        and all(n.startswith(("rpm/", "python/", "npm/", "upstream/")) for n in downloads)
+        and all(n.startswith(("rpm/", "python/")) for n in downloads)
         and all(n.startswith("notices/") for n in notices),
         "Source asset inventory mismatch",
     )
@@ -442,31 +300,10 @@ def verify(path: Path, evidence: bytes) -> dict[str, object]:
         f"python/{name.lower()}-{string(object_dict(raw)['version'])}.tar.gz"
         for name, raw in object_dict(native["python_packages"]).items()
     }
-    frontend = read_json(licences.zip_files(evidence)["frontend/inventory.json"])
-    expected_npm: set[str] = set()
-    for raw in object_dict(frontend["mapped_npm_packages"]).values():
-        info = object_dict(raw)
-        name = string(info["name"]).replace("/", "+")
-        version = string(info["version"])
-        expected_npm.add(f"npm/{name}-{version}.tgz")
     require(
-        expected_python == {n for n in downloads if n.startswith("python/")}
-        and expected_npm == {n for n in downloads if n.startswith("npm/")},
-        "Missing exact Python or npm sources",
+        expected_python == {n for n in downloads if n.startswith("python/")},
+        "Missing exact Python sources",
     )
-    upstream = upstream_sources({name.removeprefix("npm/") for name in expected_npm})
-    require(
-        {f"upstream/{name}" for name in upstream}
-        == {name for name in downloads if name.startswith("upstream/")},
-        "Missing exact upstream source trees",
-    )
-    for filename, (url, _) in upstream.items():
-        member = f"upstream/{filename}"
-        require(object_dict(downloads[member]).get("url") == url, "Upstream source URL mismatch")
-        require(
-            any(name.startswith(f"notices/{member}/") for name in notices),
-            f"Missing upstream root notice: {filename}",
-        )
     for member, raw in downloads.items():
         record = object_dict(raw)
         require(

@@ -1,6 +1,6 @@
 [project]
 name = "vencoverlay"
-version = "0.1.0.dev1"
+version = "0.1.0.dev2"
 description = "A transparent Discord voice and webcam overlay for games."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -50,6 +50,7 @@ indent-style = "space"
 [tool.basedpyright]
 include = ["src", "tests"]
 exclude = ["tests/output"]
+extraPaths = ["src"]
 pythonVersion = "3.13"
 pythonPlatform = "Linux"
 typeCheckingMode = "strict"

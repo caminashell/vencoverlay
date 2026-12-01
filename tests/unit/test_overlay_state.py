@@ -31,7 +31,7 @@ def test_order_and_animation_preserved() -> None:
     person = state.people["a"]
     assert person.alpha == pytest.approx(0.4)
     join(state, user("b"), replace(user(), name="Updated"))
-    assert state.order == ("b", "a")
+    assert tuple(state.people) == ("b", "a")
     assert state.people["a"] is person
     assert person.data.name == "Updated"
     join(state, user("b"))
@@ -87,7 +87,6 @@ def test_visibility_and_disconnect() -> None:
     state.apply(ToastMessage("join", "a", None))
     state.apply(StateMessage(None, (), state.preferences))
     assert not state.people
-    assert not state.order
     assert not state.toasts
     join(state, user())
     assert not state.visible
