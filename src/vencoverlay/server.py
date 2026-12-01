@@ -2,7 +2,9 @@
 
 import logging
 import socket
+import ssl
 from collections.abc import Callable
+from pathlib import Path
 from threading import Event, Thread
 
 from vencoverlay.protocol import MAX_MESSAGE_BYTES, Message, ProtocolError, parse_message
@@ -22,7 +24,13 @@ class CommunicationServer:
         port: int,
         on_message: Callable[[Message], None],
         on_disconnect: Callable[[], None],
+        credentials: Path,
     ) -> None:
+        self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._context.minimum_version = ssl.TLSVersion.TLSv1_3
+        self._context.verify_mode = ssl.CERT_REQUIRED
+        self._context.load_verify_locations(cafile=str(credentials / "ca.pem"))
+        self._context.load_cert_chain(credentials / "cert.pem", credentials / "key.pem")
         self._on_message = on_message
         self._on_disconnect = on_disconnect
         self._stop = Event()
@@ -59,17 +67,26 @@ class CommunicationServer:
             with client:
                 if self._stop.is_set():
                     return
-                logger.debug("Bridge connected")
                 try:
-                    client.settimeout(0.2)
-                    self._receive(client)
+                    client.settimeout(1.0)
+                    secure = self._context.wrap_socket(client, server_side=True)
                 except OSError:
-                    logger.debug("Bridge connection ended")
-                finally:
-                    self._on_disconnect()
-                    logger.debug("Bridge disconnected")
+                    logger.debug("Bridge TLS handshake rejected")
+                    continue
+                with secure:
+                    if self._stop.is_set():
+                        return
+                    logger.debug("Authenticated bridge connected")
+                    try:
+                        secure.settimeout(0.2)
+                        self._receive(secure)
+                    except OSError:
+                        logger.debug("Bridge connection ended")
+                    finally:
+                        self._on_disconnect()
+                        logger.debug("Bridge disconnected")
 
-    def _receive(self, client: socket.socket) -> None:
+    def _receive(self, client: ssl.SSLSocket) -> None:
         pending = bytearray()
         while not self._stop.is_set():
             try:

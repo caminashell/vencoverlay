@@ -39,8 +39,9 @@ for name in sorted(set(os.fsdecode(p) for p in raw.split(b'\0') if p)):
     if any(p.lower() in excluded or p.startswith('.') or p.endswith('.egg-info') for p in parts):
         if name != '.gitignore':
             continue
-    if any(any(word in p.lower() for word in ('secret', 'credential', 'password', 'token', 'private_key')) for p in parts):
-        continue
+    if name not in {'scripts/credentials.py', 'tests/foundation/test_credentials.py'}:
+        if any(any(word in p.lower() for word in ('secret', 'credential', 'password', 'token', 'private_key')) for p in parts):
+            continue
     if len(parts) == 1:
         if name not in root_files:
             continue

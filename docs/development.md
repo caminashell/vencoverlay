@@ -1,7 +1,7 @@
 # Development and builds
 
 On Fedora, install [uv](https://docs.astral.sh/uv/getting-started/installation/),
-Python 3.13+, Git, Node.js 22+ and compatible pnpm. Run project scripts as a
+Python 3.13+, Git, OpenSSL, Node.js 22+ and compatible pnpm. Run project scripts as a
 normal user with the virtual environment deactivated.
 
 ## Build from source
@@ -35,6 +35,41 @@ Use `./setup.sh` and `./validate.sh` for Python-only work. Add `--coverage` or
 for read-only environment diagnostics. After changing package metadata, rerun
 setup if needed to refresh the editable installation.
 
+## Secure transport development
+
+Credential provisioning tests require the OpenSSL command-line utility. Run:
+
+```sh
+uv run pytest tests/foundation/test_credentials.py tests/unit/test_server.py \
+    tests/frontend/test_protocol_compatibility.py tests/foundation/test_source_install.py
+```
+
+`scripts/credentials.py` generates a private CA and separate P-256 server and
+client credentials in a caller-supplied directory. Credentials last 365 days;
+the complete set is replaced when fewer than 30 days remain or certificate
+material is missing or invalid. The CA signing key is discarded after issuance.
+Unsafe ownership, permissions, symlinks and unexpected entries are refused.
+Generation is staged before replacing existing credentials. The caller must
+hold the installation/launcher lock and stop both endpoints before provisioning.
+Replacement is not a crash-atomic transaction. An abrupt process or system
+termination can leave a private staging directory (potentially containing
+temporary signing material); inspect and remove abandoned staging material
+only with both endpoints stopped. Do not copy credentials between installations.
+
+The development transport now requires TLS 1.3 with mutual authentication.
+The host loads `source-based/tls/server` under its data directory; the plugin
+loads the absolute client credential directory from `VENCOVERLAY_TLS_CLIENT`.
+The installer provisions credentials; the managed launcher renews them under
+the existing launch lock before starting either endpoint. Client credentials
+are exposed read-only via launch-scoped Flatpak arguments, not persistent
+overrides. Uninstallation removes the managed credential directory. Fedora 43 system Flatpak testing confirmed the main sandbox can read only the
+client credential directory directly, and the restricted Chromium sandbox can
+read neither directory. Automatic updates grant host execution, so these mounts
+are not an absolute isolation boundary. The compiled server accepted valid
+TLS 1.3 credentials and rejected missing client certificates and TLS 1.2.
+Missing client certificate recovery was also observed live.
+Tests use temporary directories and do not modify the installed application.
+
 ## Offline demonstration
 
 ```sh
@@ -45,7 +80,9 @@ uv run --locked --no-sync --offline vencoverlay --demo
 
 The demo uses synthetic data without Discord or network downloads. Ctrl+C
 stops it; on Linux, `SIGUSR1` toggles visibility. The native executable requires
-compatible system libraries. Do not run multiple normal instances on port 6889.
+compatible system libraries. Do not run multiple normal instances on port 6889. Normal mode needs installed
+server credentials; use the managed launcher for normal operation. Stop any
+manually launched executable before installation, repair or renewal.
 
 ## Project layout
 
@@ -78,7 +115,10 @@ The two archives are written to `dist/releases/`. Verify them with
 `./release.sh --verify ARCHIVE` and `./release.sh --verify-sources ARCHIVE`.
 The latter uses the matching local licence evidence. `./release.sh` alone
 creates a local test package without the companion source evidence.
-Vencord is not bundled; the installer builds it on the target system.
+Vencord is not bundled; the installer builds it on the target system. The
+OpenSSL command-line tool is a system prerequisite, not a separately bundled
+application. Review the actual native inventory for TLS-related libraries and
+CPython modules before publication; do not reuse evidence from an older build.
 
 Keep historical assets separate from new candidates. Use a new project version
 before publishing, and review the [licences and corresponding source](licences/third-party-source.md).

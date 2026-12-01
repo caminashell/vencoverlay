@@ -249,7 +249,7 @@ wheels = [
 
 [[package]]
 name = "vencoverlay"
-version = "0.1.0.dev2"
+version = "0.1.0.dev3"
 source = { editable = "." }
 dependencies = [
     { name = "pycairo", marker = "sys_platform == 'linux'" },

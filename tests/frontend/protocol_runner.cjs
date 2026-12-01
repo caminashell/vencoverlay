@@ -1,7 +1,7 @@
 /* Test the real compiled protocol module, without loading Discord or Electron. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const net = require("node:net");
+const tls = require("node:tls");
 const path = require("node:path");
 const p = require(process.argv[2]);
 const voiceModule = require(path.join(path.dirname(process.argv[2]), "voice.js"));
@@ -87,6 +87,16 @@ function boundaries() {
     console.log(JSON.stringify([p.MAX_MESSAGE_BYTES, p.MAX_FRAME_BYTES, p.MAX_FRAME_WIDTH, p.MAX_FRAME_HEIGHT]));
 }
 
+function serverOptions() {
+    const directory = path.join(path.dirname(process.env.VENCOVERLAY_TLS_CLIENT), "server");
+    return {
+        ca: fs.readFileSync(path.join(directory, "ca.pem")),
+        cert: fs.readFileSync(path.join(directory, "cert.pem")),
+        key: fs.readFileSync(path.join(directory, "key.pem")),
+        requestCert: true, rejectUnauthorized: true, minVersion: "TLSv1.3",
+    };
+}
+
 function loadNative() {
     // Transpile the native entry point with the same compiler used for protocol.ts.
     // Full native type checking is provided separately by Vencord's own tsc gate.
@@ -107,7 +117,7 @@ async function native() {
     const helper = loadNative();
     let client;
     let received = "";
-    const server = net.createServer(socket => {
+    const server = tls.createServer(serverOptions(), socket => {
         client = socket;
         socket.setEncoding("utf8");
         socket.on("data", chunk => { received += chunk; });
@@ -153,7 +163,7 @@ async function reconnect() {
     const helper = loadNative();
     const clients = new Set();
     let received = "";
-    const server = net.createServer(socket => {
+    const server = tls.createServer(serverOptions(), socket => {
         clients.add(socket);
         socket.setEncoding("utf8");
         socket.on("data", chunk => { received += chunk; });
@@ -210,10 +220,10 @@ async function reconnect() {
 }
 
 // Deterministic transport tests: control the socket and clock without relying
-// on OS buffering or timing races. The real TCP path is tested separately.
+// on OS buffering or timing races. The real TLS path is tested separately.
 function lifecycle() {
     const { EventEmitter } = require("node:events");
-    const originalConnect = net.connect;
+    const originalConnect = tls.connect;
     const originalSetTimeout = global.setTimeout;
     const originalClearTimeout = global.clearTimeout;
     const sockets = [];
@@ -224,20 +234,21 @@ function lifecycle() {
         writableLength = 0;
         lines = [];
         setNoDelay() {}
-        setTimeout(ms) { this.timeout = ms; }
         destroy() { this.destroyed = true; this.writable = false; }
         write(line) { this.lines.push(line); return false; }
     }
-    net.connect = options => {
+    tls.connect = options => {
         const socket = new FakeSocket();
         socket.port = options.port;
         assert.equal(options.host, "127.0.0.1");
+        assert.equal(options.minVersion, "TLSv1.3");
+        assert.equal(options.rejectUnauthorized, true);
         sockets.push(socket);
         return socket;
     };
     global.setTimeout = (fn, ms) => {
-        assert.equal(ms, 2000);
-        const timer = { fn };
+        assert.ok(ms === 2000 || ms === 5000);
+        const timer = { fn, ms };
         timers.add(timer);
         return timer;
     };
@@ -246,6 +257,7 @@ function lifecycle() {
         assert.equal(timers.size, 1);
         const [timer] = timers;
         timers.delete(timer);
+        assert.equal(timer.ms, 2000);
         timer.fn();
     };
     let helper;
@@ -257,20 +269,22 @@ function lifecycle() {
         assert.equal(helper.connectionStatus(), null);
         assert.equal(helper.send(null, state, null), false);
         const [first] = sockets;
-        assert.equal(first.timeout, 5000);
+        assert.equal([...timers][0].ms, 5000);
         assert.equal(helper.setPort(null, 12346), true);
         assert.equal(first.destroyed, true);
         const second = sockets[1];
         assert.equal(second.port, 12346);
-        first.emit("connect");
+        first.emit("secureConnect");
         first.emit("error", new Error("obsolete"));
         first.emit("close");
         assert.equal(helper.connectionStatus(), null);
-        assert.equal(timers.size, 0);
+        assert.equal(timers.size, 1);
         second.emit("connect");
+        assert.equal(helper.connectionStatus(), null);
+        second.emit("secureConnect");
         const epoch = helper.connectionStatus();
         assert.equal(typeof epoch, "number");
-        assert.equal(second.timeout, 0);
+        assert.equal(timers.size, 0);
         assert.equal(helper.send(null, speaking, epoch), false);
         assert.equal(helper.canSendFrame(null, epoch), false);
         assert.equal(helper.send(null, state, epoch), true);
@@ -289,7 +303,7 @@ function lifecycle() {
         second.emit("close");
         fireRetry();
         const third = sockets[2];
-        third.emit("connect");
+        third.emit("secureConnect");
         const nextEpoch = helper.connectionStatus();
         assert.notEqual(nextEpoch, epoch);
         assert.equal(helper.send(null, state, epoch), false);
@@ -305,21 +319,24 @@ function lifecycle() {
         assert.equal(helper.setPort(null, 12347), false);
         assert.equal(helper.start(null, 12347), true);
         const fourth = sockets[3];
-        fourth.emit("timeout");
+        const [deadline] = timers;
+        assert.equal(deadline.ms, 5000);
+        timers.delete(deadline);
+        deadline.fn();
         assert.equal(fourth.destroyed, true);
         fourth.emit("close");
         fireRetry();
         const fifth = sockets[4];
         helper.disconnect();
         assert.equal(fifth.destroyed, true);
-        fifth.emit("connect");
+        fifth.emit("secureConnect");
         fifth.emit("close");
         assert.equal(helper.connectionStatus(), null);
         assert.equal(timers.size, 0);
         assert.equal(sockets.length, 5);
     } finally {
         helper?.disconnect();
-        net.connect = originalConnect;
+        tls.connect = originalConnect;
         global.setTimeout = originalSetTimeout;
         global.clearTimeout = originalClearTimeout;
     }

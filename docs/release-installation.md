@@ -6,14 +6,14 @@ Other Fedora versions and desktop sessions have not yet been validated.
 ## Requirements
 
 - Discord Flatpak, launched at least once.
-- Python 3.11+, Git, Node.js 22+, compatible pnpm, curl and Flatpak.
+- Python 3.11+, Git, Node.js 22+, compatible pnpm, curl, OpenSSL and Flatpak.
 - GTK3 runtime libraries; GTK Layer Shell for supported Wayland compositors,
   or XWayland for the fallback.
 
 On Fedora, install missing dependencies with DNF, for example:
 
 ```sh
-sudo dnf install git nodejs pnpm curl gtk3 gtk-layer-shell
+sudo dnf install git nodejs pnpm curl openssl gtk3 gtk-layer-shell
 ```
 
 ## Install
@@ -21,7 +21,7 @@ sudo dnf install git nodejs pnpm curl gtk3 gtk-layer-shell
 Extract the installation archive. It contains the native executable and plugin
 source; no Python development environment or manual Vencord build is needed.
 If installing from a source checkout instead, build with `./build.sh` first
-(see `docs/development.md`).
+(see the development guide in the repository or included project source).
 
 Remove any installation from `v0.1.0.dev1` using its original uninstaller first.
 Close Discord completely, including its tray icon, and stop any running overlay.
@@ -54,7 +54,13 @@ installation. The read-only check can run while Discord is open.
 
 To update VencOverlay itself, extract the new release archive and run its
 `./install.sh`. From a source checkout, rebuild first.
-User settings are retained. The managed Vencord checkout is stored under
+User settings are retained. This secure-transport revision generates local TLS
+credentials automatically. Launch Discord through the managed desktop entry;
+credentials are checked and renewed before launch. No system trust store changes
+are needed. Missing or invalid certificates are replaced automatically; unsafe
+permissions or symlinks are refused. If startup fails, close both applications
+and run the installer or repair command. Do not copy or share private keys.
+Older `v0.1.0.dev2` packages do not implement TLS. The managed Vencord checkout is stored under
 `~/.local/share/vencoverlay/source-based/Vencord/` by default; do not move it.
 
 During installation, choose manual or automatic Vencord updates. Manual updates
@@ -72,8 +78,10 @@ restored. A failed patch or other installation failure may require repair or
 rerunning the installer. Do not delete the managed checkout while Discord
 references it.
 
-Download the matching third-party source archive from the same GitHub release.
+For published packages, download the matching third-party source archive from
+the same GitHub release.
 Verify its checksum against `licenses/source-asset.json`. The native component
 summary and original licence texts are in `licenses/third-party-evidence.zip`.
-See `source/vencoverlay-source.zip` for project source and
-`docs/development.md` within it for rebuilding with modified dependencies.
+The installation archive contains `source/vencoverlay-source.zip`, which
+includes `docs/development.md` and the rebuild procedure. These paths are
+relative to the extracted installation archive, not the Git checkout.

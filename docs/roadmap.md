@@ -2,13 +2,18 @@
 
 ## Current priority
 
-Complete the source-based Vencord integration and simplify the project. The
-replacement installer passed Fedora VM installation, update, repair and removal
-checks. Both manual and opt-in automatic update modes work; the latter requires
-Flatpak host-execution permission. The replacement package has passed Fedora VM
-installation and runtime checks.
-Finish final validation and redistribution review before publishing or resuming
-native Discord support.
+Source-based Vencord integration and native-only packaging were released in
+`0.1.0.dev2`. Before native Discord support, introduce mutually authenticated
+TLS on the existing loopback connection. Preserve NDJSON, the configurable port
+and existing reconnect behaviour; do not fall back to plaintext.
+
+Python/Node.js interoperability, credential provisioning and transport tests
+have passed. The secure-transport branch also passed Fedora 43 system Flatpak
+installation, compiled TLS authentication and direct sandbox credential access
+checks. Missing certificate recovery and normal overlay operation were observed.
+The published `0.1.0.dev2` release still uses plaintext TCP. Final review,
+credential lifecycle acceptance and secure release packaging precede platform
+expansion.
 
 ## Planned compatibility
 
@@ -43,7 +48,7 @@ other architectures, mobile and development/test client channels are deferred.
 
 ## Development order
 
-1. Complete source-based Vencord integration and simplify the project.
+1. Complete secure transport review and release acceptance.
 2. Support Fedora native Discord (RPM Fusion first, then official RPM) and
    test coexistence with Flatpak.
 3. Extend Linux setup, validation, build and installation support to the other
@@ -76,6 +81,8 @@ record the limitation.
   unsafe or ambiguous targets are refused.
 - Discord/Vesktop launch starts the overlay, shutdown stops it and releases its
   localhost listener; no duplicate instances or login autostart.
+- Authenticated TLS 1.3, credential provisioning, renewal, repair and removal
+  work on each target; no plaintext fallback or unnecessary credential access.
 - Voice and image behaviour, click-through, desktop panels, fullscreen, monitor
   geometry and scaling pass live tests. Existing supported targets do not regress.
 - Record OS, architecture, desktop, client version, Vencord revision and package

@@ -5,7 +5,11 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 : "${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}"
 lock="$XDG_RUNTIME_DIR/vencoverlay-discord.lock"
 [[ ! -L "$lock" ]] || { echo 'Unsafe VencOverlay lock' >&2; exit 1; }
-run=(flatpak run --@SCOPE@ --branch=stable --arch=@ARCH@ --command=com.discordapp.Discord --file-forwarding com.discordapp.Discord)
+run=(flatpak run --@SCOPE@ --branch=stable --arch=@ARCH@
+    --filesystem="$ROOT/tls/client:ro"
+    --nofilesystem="$ROOT/tls/server"
+    --env="VENCOVERLAY_TLS_CLIENT=$ROOT/tls/client"
+    --command=com.discordapp.Discord --file-forwarding com.discordapp.Discord)
 running() {
     local apps
     apps=$(flatpak ps --columns=application) || return 2
@@ -32,6 +36,7 @@ else
         exit 1
     fi
 fi
+(cd -- "$ROOT" && python3 -m scripts.credentials "$ROOT/tls")
 "$ROOT/vencoverlay" 9>&- &
 overlay_pid=$!
 cleanup() {

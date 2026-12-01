@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import credentials
 from scripts import flatpak_install as installer
 
 
@@ -125,6 +126,8 @@ def test_install_repair_update_remove(
         "automatic-owned" if mode == "automatic" else mode.removesuffix("-existing")
     )
     assert installer.points_to(discord, paths.patcher)
+    credentials.validate(paths.tls)
+    original_ca = (paths.tls / "client/ca.pem").read_bytes()
     assert (paths.host / "vencoverlay").read_bytes() == binary.read_bytes()
     assert "@@u %U @@" in paths.desktop.read_text()
     assert "DBusActivatable=false" in paths.desktop.read_text()
@@ -139,6 +142,14 @@ def test_install_repair_update_remove(
     installer.operate(paths, discord, "update")
     assert operations[-1] == "update"
     assert operations.count("inject") == 2
+    assert (paths.tls / "client/ca.pem").read_bytes() == original_ca
+    (paths.tls / "client/key.pem").unlink()
+    with pytest.raises(ValueError, match="Unsafe credential file"):
+        installer.operate(paths, discord, "check")
+    assert not (paths.tls / "client/key.pem").exists()
+    installer.operate(paths, discord, "repair")
+    credentials.validate(paths.tls)
+    assert (paths.tls / "client/ca.pem").read_bytes() != original_ca
     installer.operate(paths, discord, "uninstall")
     expected = ["restore", "remove-permission"]
     if mode == "automatic":
@@ -236,6 +247,7 @@ def test_launcher_preserves_arguments_and_stops_overlay(
 ) -> None:
     paths, discord = installation
     paths.host.mkdir(parents=True)
+    installer.publish_launcher(paths, discord, installer.desktop_contents(discord, paths))
     wrapper = paths.host / "discord-with-overlay"
     wrapper.write_bytes(installer.launcher(discord))
     wrapper.chmod(0o755)
@@ -272,12 +284,27 @@ def test_launcher_preserves_arguments_and_stops_overlay(
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
+    credentials.validate(paths.tls)
+    arguments = (tmp_path / "args").read_text().splitlines()
+    assert f"--filesystem={paths.tls / 'client'}:ro" in arguments
+    assert f"--nofilesystem={paths.tls / 'server'}" in arguments
+    assert f"--env=VENCOVERLAY_TLS_CLIENT={paths.tls / 'client'}" in arguments
     assert (tmp_path / "overlay-start").exists() and (tmp_path / "overlay-stop").exists()
     assert (tmp_path / "args").read_text().splitlines()[-3:] == [
         "@@u",
         "https://example.invalid/a b",
         "@@",
     ]
+    (paths.tls / "client/key.pem").chmod(0o644)
+    for name in ("overlay-start", "overlay-stop", "args"):
+        (tmp_path / name).unlink()
+    result = subprocess.run(
+        [str(wrapper)], env=env, capture_output=True, text=True, check=False, timeout=10
+    )
+    assert result.returncode != 0
+    assert "Unsafe credential file permissions" in result.stderr
+    assert not (tmp_path / "overlay-start").exists()
+    assert not (tmp_path / "args").exists()
 
 
 @pytest.mark.parametrize("automatic", [True, False])

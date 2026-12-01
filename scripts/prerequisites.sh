@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared Fedora development checks. Sourcing this file performs no actions.
-SYSTEM_PACKAGES=(python3 python3-devel gcc gcc-c++ make git patchelf pkgconf-pkg-config glib2-devel gobject-introspection-devel cairo-devel cairo-gobject-devel gtk3 pango gdk-pixbuf2)
+SYSTEM_PACKAGES=(openssl python3 python3-devel gcc gcc-c++ make git patchelf pkgconf-pkg-config glib2-devel gobject-introspection-devel cairo-devel cairo-gobject-devel gtk3 pango gdk-pixbuf2)
 OPTIONAL_PACKAGES=(gtk-layer-shell gtk-layer-shell-devel xorg-x11-server-Xwayland)
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -35,7 +35,7 @@ check_system() {
         printf 'Missing RPM: %s\n' "${missing_packages[@]}"
         failed=1
     fi
-    for tool in python3 uv git gcc g++ make patchelf pkg-config; do
+    for tool in openssl python3 uv git gcc g++ make patchelf pkg-config; do
         if command -v "$tool" >/dev/null; then printf 'OK: %s\n' "$tool"; else warn "Missing command: $tool"; failed=1; fi
     done
     for library in girepository-2.0 cairo cairo-gobject; do

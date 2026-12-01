@@ -17,7 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 
-from scripts import native_artifacts
+from scripts import credentials, native_artifacts
 from scripts.artifacts import object_dict, require, string
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +54,10 @@ class Paths:
     desktop: Path
     config: Path
     lock: Path
+
+    @property
+    def tls(self) -> Path:
+        return self.host / "tls"
 
     @property
     def source(self) -> Path:
@@ -277,6 +281,10 @@ def check_paths(paths: Paths, discord: Discord) -> None:
         paths.desktop_backup,
         paths.host / "vencoverlay",
         paths.host / "discord-with-overlay",
+        paths.tls,
+        paths.host / "scripts",
+        paths.host / "scripts/credentials.py",
+        paths.host / "scripts/artifacts.py",
     ):
         safe_path(path)
     require(
@@ -455,6 +463,10 @@ def native_executable() -> Path:
 def publish_launcher(paths: Paths, discord: Discord, contents: bytes) -> None:
     wrapper = paths.host / "discord-with-overlay"
     safe_path(wrapper)
+    helpers = paths.host / "scripts"
+    helpers.mkdir(exist_ok=True)
+    for name in ("credentials.py", "artifacts.py"):
+        shutil.copy2(ROOT / "scripts" / name, helpers / name)
     wrapper.write_bytes(launcher(discord))
     wrapper.chmod(0o755)
     paths.desktop.parent.mkdir(parents=True, exist_ok=True)
@@ -478,6 +490,11 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
         if not paths.marker.exists():
             print("Installation state: Not installed")
             return
+        require(
+            (paths.host / "scripts/credentials.py").is_file(),
+            "Secure transport not installed; run ./install.sh",
+        )
+        credentials.validate(paths.tls, minimum_days=0)
         policy = update_policy(paths)
         check_build(paths.source, automatic=policy != "manual")
         require(
@@ -521,6 +538,12 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
         print("VencOverlay removed; standard Vencord restored")
         return
     contents = desktop_contents(discord, paths)
+    require(shutil.which("openssl") is not None, "Missing openssl; see the installation guide")
+    if action != "install":
+        require(
+            (paths.host / "scripts/credentials.py").is_file(),
+            "Secure transport not installed; run ./install.sh",
+        )
     if action in {"install", "update"}:
         for tool in ("git", "node", "pnpm"):
             require(shutil.which(tool) is not None, f"Missing {tool}; see the installation guide")
@@ -529,6 +552,7 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
         paths.host.mkdir(parents=True, exist_ok=True)
         paths.marker.write_text(discord.scope + "\n")
         select_updates(paths)
+        credentials.provision(paths.tls)
         build(paths, ROOT / "plugin/vencoverlay")
         invoke_installer(discord, paths)
         shutil.copy2(binary, paths.host / "vencoverlay")
@@ -537,6 +561,7 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
         require(
             os.access(paths.host / "vencoverlay", os.X_OK), "Executable missing; run ./install.sh"
         )
+        credentials.provision(paths.tls)
         policy = update_policy(paths)
         if action == "update":
             build(paths, None)

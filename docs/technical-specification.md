@@ -1,9 +1,10 @@
 # VencOverlay technical specification
 
-**Implementation baseline:** source-based Vencord integration development branch,
-based on the published `0.1.0.dev1` application and plugin. Installation and
-update behaviour has been tested on Fedora 43 GNOME Wayland with Discord
-Flatpak; replacement release assembly awaits real Fedora validation.
+**Implementation baseline:** secure-transport development branch based on
+published `0.1.0.dev2`. Source-based installation and native-only packaging
+were released in dev2; TLS is implemented and live-tested on Fedora 43 GNOME
+Wayland with system Discord Flatpak but is not yet published. The project
+version remains `0.1.0.dev2` until release preparation.
 
 For ordinary use, see the [installation steps](../README.md#installation).
 For current commands, see [development](development.md) and
@@ -40,7 +41,7 @@ flowchart TB
         Camera --> IPC
         IPC --> Native[native.ts: socket ownership and validation]
     end
-    Native -->|IPv4 TCP 127.0.0.1:6889 / UTF-8 NDJSON| Server
+    Native -->|IPv4 TLS 1.3 127.0.0.1:6889 / UTF-8 NDJSON| Server
     subgraph Host[Standalone host application]
         Server[server.py / worker thread] --> Inbox[runtime.py / bounded inbox]
         Inbox --> Controller[GTK owner thread / RuntimeController]
@@ -88,7 +89,8 @@ thread.
 | `src/vencoverlay/renderer.py` | Visual layout, drawing, styles and image presentation |
 | `src/vencoverlay/image_cache.py`, `image_decode.py` | Bounded avatar retrieval, PNG/JPEG checks, GdkPixbuf decoding and frame storage |
 | `src/vencoverlay/demo.py` | Synthetic, offline runtime feed and generated images |
-| `scripts/flatpak_install.py`, `discord-with-overlay.sh` | Deployment, integrity checks, ownership and launcher supervision |
+| `scripts/flatpak_install.py`, `scripts/discord-with-overlay.sh` | Deployment, integrity checks, ownership and launcher supervision |
+| `scripts/credentials.py` | Local CA and endpoint credential generation, validation and renewal |
 | `build.sh`, `scripts/frontend.sh`, `scripts/source-build.mjs`, `scripts/artifacts.py` | Native and local frontend builds, artifact helpers |
 
 ## 3. Runtime lifecycle and connection recovery
@@ -99,8 +101,9 @@ The managed per-user desktop entry wraps the exported Discord Flatpak command.
 The launcher uses a shared `flock` lock in `$XDG_RUNTIME_DIR/vencoverlay-discord.lock`
 to coordinate with installation and prevent overlapping managed launches. If
 Discord was started independently, it forwards the launch without taking over
-that process. Otherwise it starts the standalone executable, launches Discord
-with preserved URI/file-forwarding arguments, waits for the foreground Flatpak
+that process. Otherwise it validates or provisions TLS credentials under the
+launch lock, starts the standalone executable and launches Discord
+with preserved URI/file-forwarding arguments and launch-scoped credential access, waits for the foreground Flatpak
 command to exit and terminates its own overlay child. It does not implement an
 overlay crash-restart supervisor or automatic login startup.
 
@@ -126,13 +129,14 @@ Discord exits. Re-enabling does not require restarting the host.
 ```mermaid
 sequenceDiagram
     participant L as Managed launcher
-    participant H as Host TCP server
+    participant H as Host TLS server
     participant R as Vencord renderer
     participant N as Native helper
+    L->>L: Validate or renew credentials
     L->>H: Start executable
     L->>R: Launch Discord
     R->>N: start(port)
-    N->>H: Connect TCP
+    N->>H: Mutually authenticated TLS handshake
     R->>N: connectionStatus()
     N-->>R: Connected, current epoch
     R->>N: Full state (epoch)
@@ -148,7 +152,7 @@ sequenceDiagram
 
 | Mechanism | Value / rule |
 |---|---|
-| Socket reconnect | Retry after 2,000 ms; connect timeout 5,000 ms |
+| Socket reconnect | Retry after 2,000 ms; TCP/TLS connection deadline 5,000 ms; connected only after secureConnect |
 | Renderer status polling | 250 ms |
 | Full state heartbeat | 2,000 ms, in addition to dirty state and new connections |
 | State coalescing | 30 ms |
@@ -218,12 +222,12 @@ is tested, but live migration from the original profile is unverified.
 
 ## 5. Wire protocol
 
-Transport is a single TCP byte stream on IPv4 `127.0.0.1`, configurable port
+The development transport is a mutually authenticated TLS 1.3 stream on IPv4 `127.0.0.1`, configurable port
 (default 6889), one active accepted client at a time. Each message is a UTF-8
 JSON object followed by LF (`\n`); TCP chunk boundaries have no message meaning.
-Maximum JSON payload is 8 MiB excluding the newline. There is no version field,
-handshake, authentication, encryption or server acknowledgement. Keep both
-components from compatible builds. The native side uses strict type/field
+Maximum JSON payload is 8 MiB excluding the newline. TLS authentication
+precedes message processing. There is no application protocol version field
+or server acknowledgement. Keep both components from compatible builds. The native side uses strict type/field
 validation; the Python parser independently checks required values, duplicate
 participant IDs and bounds, and is not an identical exact-key validator.
 
@@ -271,8 +275,10 @@ Native writes enforce projected buffered size: frames are expendable above
 4 MiB; controls may use up to 8 MiB plus LF. A control overflow resets the
 connection rather than silently dropping state transitions. Frames are checked
 for capacity before capture and again at the final write. The Python server
-reads chunks of up to 65,536 bytes with a 200 ms socket timeout, reassembles LF
-messages, ignores malformed messages, and closes the connection on an oversized
+requires a verified client certificate within a one-second handshake deadline.
+Unauthenticated connections do not dispatch messages or disconnect events.
+For authenticated connections, the server uses a 200 ms read timeout, reassembles
+LF messages, ignores malformed messages and closes the connection on an oversized
 line. A subsequent client can connect. Neither side queues unlimited frames.
 
 ## 6. Host dispatch, state and rendering
@@ -423,7 +429,7 @@ restart. The config loader does not create a default file on startup.
 |---|---|
 | `~/.config/vencoverlay/config.toml` | Local settings |
 | `~/.cache/vencoverlay/avatars/` | Avatar cache |
-| `~/.local/share/vencoverlay/` | Managed data, including `flatpak/` integration |
+| `~/.local/share/vencoverlay/source-based/` | Managed executable, launcher, Vencord checkout, provisioning helpers and TLS credentials |
 | `~/.local/state/vencoverlay/vencoverlay.log` | Optional rotating log |
 
 Absolute XDG config/cache/data/state overrides are honoured. Windows path
@@ -472,13 +478,38 @@ It is not part of the current installation workflow.
 
 ### Trust and data handling
 
-The loopback-only socket is not externally bound, but it is unauthenticated and
-unencrypted. Other local processes able to connect could provide arbitrary
-valid protocol messages or HTTP(S) avatar URLs; the host cannot authenticate the
-plugin or restrict avatar downloads to a specific CDN. Do not expose or forward
-this port or treat local process isolation as a security guarantee. Incoming
-schemas, frame/image limits and bounded queues limit resource use but are not
-an authentication mechanism. No remote VencOverlay telemetry/service is present
+The transport requires TLS 1.3 with installation-specific mutual certificate
+authentication. The server requires a client certificate signed by its local
+CA; the plugin uses only its local CA and verifies the server IP identity.
+There is no plaintext fallback. The published dev2 release uses plaintext TCP.
+
+#### Credential lifecycle
+
+The default root is `~/.local/share/vencoverlay/source-based/tls/` (honouring
+absolute `XDG_DATA_HOME`). Both `server/` and `client/` contain `ca.pem`,
+`cert.pem` and `key.pem`. OpenSSL generates a private local CA and distinct
+P-256 endpoint keys. The server certificate has IP SAN `127.0.0.1` and server
+authentication usage; the client certificate has client authentication usage.
+The CA signing key is discarded after successful generation. All directories
+are mode 0700 and credential files mode 0600. No system trust store is changed.
+
+Installation, update, repair and managed startup validate credentials under the
+existing shared lock. The complete set is rotated if invalid, missing or within
+30 days of expiry (365-day validity). Valid credentials are retained. Unsafe
+ownership, permissions, symlinks or unexpected entries prevent provisioning.
+Replacement is staged, but not crash-atomic; a hard interruption can leave
+abandoned private staging material. Both endpoints must be stopped before
+provisioning. Uninstallation removes the managed root.
+
+The Flatpak launcher exports `VENCOVERLAY_TLS_CLIENT` and mounts only the client
+directory read-only, explicitly denying the server directory for that launch.
+Live inspection confirmed direct access to client material in the main sandbox
+and no direct credential access in the restricted Chromium sandbox. Automatic
+updates grant host execution, so they can bypass these filesystem restrictions.
+TLS does not isolate applications with the same user privileges or prevent
+denial of service. Avatar URLs are not restricted to a specific CDN. Do not
+expose or forward this port. Incoming schemas, frame/image limits and bounded
+queues limit resource use. No remote VencOverlay telemetry/service is present
 in this implementation. The normal Discord/Vencord services remain independent.
 Installation downloads and builds upstream Vencord and invokes its installer.
 Trust the source and artifact distribution channels; the release checksums
@@ -549,9 +580,20 @@ proof of concept updated Vencord from `4dc10c5c` to `ff5810de` with the plugin
 retained. The native-only candidate was built and its two release archives
 verified on Fedora 43. The extracted package passed installation over an
 existing deployment, removal, fresh installation and live overlay operation
-with automatic updates in the Fedora VM. Manual-mode overlay operation after
-rebuilding remains to be explicitly confirmed. Final clean-tagged artifacts
-and the participant-state simplification still require runtime acceptance.
+with automatic updates in the Fedora VM. The clean tagged dev2 release was built, upgraded in the VM and published with
+verified release checksums. Manual-mode builds remove the in-client updater;
+manual-mode overlay operation after rebuilding was not separately recorded.
+
+The secure-transport branch passed host validation and a native build. Live
+OpenSSL probes against the compiled executable negotiated TLS 1.3 with a valid
+client certificate, rejected a missing certificate and rejected TLS 1.2.
+Sandbox inspection confirmed direct credential isolation. Removing the client
+certificate caused both endpoint certificates to be regenerated on launch.
+Normal overlay operation was accepted qualitatively; no new controlled
+performance benchmark or explicit webcam capture evidence was supplied.
+Startup preservation and renewal across actual expiry, secure update/repair/
+removal and packaged secure release acceptance remain to be recorded live;
+automated tests cover these lifecycle operations.
 
 The published bundled-runtime release's historical validation and acceptance
 records are retained in the [v0.1.0.dev1 specification](https://github.com/caminashell/vencoverlay/blob/v0.1.0.dev1/docs/technical-specification.md)
@@ -568,14 +610,14 @@ Individual Fedora RPM rebuilds have not been tested.
 | Webcam and screen share | Simulated tests only for camera capture; live webcam capture deferred; stream video not implemented. |
 | Other targets | Native Discord, Vesktop, per-user Flatpak, other distributions and Windows remain unvalidated; Windows backend absent. |
 | Recovery | Explicit repair is supported; no independent crash restart, automatic Flatpak repatch or installation crash journal. |
-| Security and release | Loopback trust only; no peer authentication or signatures. Final build-specific notice/source review and tagged release acceptance remain required. |
+| Security and release | TLS 1.3 with mutual authentication; same-user access, host-execution permission, denial of service and interrupted credential rotation remain limitations. Release checksums are unsigned. Final build-specific notice/source review and tagged secure release acceptance remain required. |
 
 The original A4 30-second samples of both Nuitka processes measured average CPU
 1.53% idle, 13.70% with eight voice participants and 6.95% during fullscreen
 voice use, with average PSS around 67 MiB. These are percentages of one logical
 CPU, not controlled benchmarks; they exclude webcam, Discord and compositor
-costs and do not establish long-term memory behaviour. Full measurements and
-limitations are recorded in [historical frontend development](https://github.com/caminashell/vencoverlay/blob/v0.1.0.dev1/docs/frontend-development.md).
+costs and do not establish long-term memory behaviour. These measurements predate TLS; they are historical context, not evidence of
+secure-transport performance.
 
 Maintain this specification alongside changes to the protocol, backend,
 installer, settings and builds. Distinguish simulated tests, observed live

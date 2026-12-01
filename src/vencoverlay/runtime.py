@@ -290,9 +290,11 @@ def run_runtime(
                 getpid(),
             )
         else:
-            server = CommunicationServer(config.port, inbox.put, inbox.disconnect)
+            server = CommunicationServer(
+                config.port, inbox.put, inbox.disconnect, paths.data_dir / "source-based/tls/server"
+            )
             cleanup.callback(server.close)
-            logger.info("Listening on 127.0.0.1:%d (%s)", server.port, selection.reason)
+            logger.info("TLS listener on 127.0.0.1:%d (%s)", server.port, selection.reason)
         for interval, callback in (
             (ANIMATION_INTERVAL_MS, update),
             (500, window.maintain_stacking),

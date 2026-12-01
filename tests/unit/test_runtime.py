@@ -2,6 +2,7 @@
 
 import signal
 import socket
+import ssl
 from collections.abc import Callable, Generator
 from dataclasses import replace
 from pathlib import Path
@@ -287,7 +288,10 @@ def native_runtime(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeLoop, Mock, Moc
         return modules[name]
 
     def server_factory(
-        _port: int, on_message: Callable[[Message], None], _on_disconnect: Callable[[], None]
+        _port: int,
+        on_message: Callable[[Message], None],
+        _on_disconnect: Callable[[], None],
+        _credentials: Path,
     ) -> Mock:
         on_message(snapshot())
         return server
@@ -364,7 +368,11 @@ def test_runtime_bind_failure_releases_window(
 
 
 @pytest.mark.integration
-def test_real_bridge_to_runtime(controller: tuple[RuntimeController, Surface, Clock]) -> None:
+def test_real_bridge_to_runtime(
+    controller: tuple[RuntimeController, Surface, Clock],
+    tls_root: Path,
+    tls_client: ssl.SSLContext,
+) -> None:
     control, surface, _ = controller
     received = Event()
     disconnected = Event()
@@ -377,9 +385,12 @@ def test_real_bridge_to_runtime(controller: tuple[RuntimeController, Surface, Cl
         control.inbox.disconnect()
         disconnected.set()
 
-    server = CommunicationServer(0, on_message, on_disconnect)
+    server = CommunicationServer(0, on_message, on_disconnect, tls_root / "server")
     try:
-        with socket.create_connection(("127.0.0.1", server.port), timeout=2) as client:
+        with tls_client.wrap_socket(
+            socket.create_connection(("127.0.0.1", server.port), timeout=2),
+            server_hostname="127.0.0.1",
+        ) as client:
             client.sendall(b'{"t":"state","channel":{"id":"voice","name":"Voice"},"users":[]}\n')
             assert received.wait(2)
             assert control.state.channel is None  # Network thread must not mutate state.

@@ -5,7 +5,9 @@
  */
 
 import { IpcMainInvokeEvent } from "electron";
-import { connect, Socket } from "net";
+import { readFileSync } from "fs";
+import { isAbsolute, join } from "path";
+import { connect, TLSSocket } from "tls";
 
 import { ControlMessage, DEFAULT_PORT, isFramePayload, isPort, MAX_MESSAGE_BYTES, serialiseControl, serialiseFrame } from "./protocol";
 
@@ -14,7 +16,7 @@ const CONNECT_TIMEOUT_MS = 5000;
 const MAX_FRAME_BUFFER = 4 * 1024 * 1024;
 const MAX_CONTROL_BUFFER = MAX_MESSAGE_BYTES + 1;
 
-let socket: Socket | null = null;
+let socket: TLSSocket | null = null;
 let active = false;
 let connected = false;
 let synchronised = false;
@@ -48,9 +50,16 @@ function reportFailure() {
 
 function openConnection() {
     if (!active || socket !== null) return;
-    let current: Socket;
+    let current: TLSSocket;
     try {
-        current = connect({ host: "127.0.0.1", port });
+        const directory = process.env.VENCOVERLAY_TLS_CLIENT;
+        if (!directory || !isAbsolute(directory)) throw new Error("Missing TLS credentials path");
+        current = connect({
+            host: "127.0.0.1", port, minVersion: "TLSv1.3", rejectUnauthorized: true,
+            ca: readFileSync(join(directory, "ca.pem")),
+            cert: readFileSync(join(directory, "cert.pem")),
+            key: readFileSync(join(directory, "key.pem")),
+        });
     } catch {
         reportFailure();
         scheduleRetry();
@@ -59,21 +68,19 @@ function openConnection() {
     // Own the socket from the start, not only after the connect event.
     socket = current;
     current.setNoDelay(true);
-    current.setTimeout(CONNECT_TIMEOUT_MS);
-    current.on("connect", () => {
+    const deadline = setTimeout(() => current.destroy(), CONNECT_TIMEOUT_MS);
+    current.on("secureConnect", () => {
+        clearTimeout(deadline);
         if (socket !== current || !active) return;
-        current.setTimeout(0);
         connected = true;
         synchronised = false;
         epoch++;
         reportedFailure = false;
         console.info("[VencOverlay] Overlay connected.");
     });
-    current.on("timeout", () => {
-        if (socket === current && !connected) current.destroy();
-    });
     current.on("error", () => current.destroy());
     current.on("close", () => {
+        clearTimeout(deadline);
         if (socket !== current) return;
         socket = null;
         connected = synchronised = false;
@@ -105,11 +112,11 @@ export function connectionStatus() {
     return connected && socket && !socket.destroyed ? epoch : null;
 }
 
-function currentSocket(expectedEpoch: number): Socket | null {
+function currentSocket(expectedEpoch: number): TLSSocket | null {
     return active && connected && Number.isSafeInteger(expectedEpoch) && expectedEpoch === connectionStatus() && socket?.writable ? socket : null;
 }
 
-function write(current: Socket, line: string, limit: number, control: boolean) {
+function write(current: TLSSocket, line: string, limit: number, control: boolean) {
     if (current.writableLength + Buffer.byteLength(line, "utf8") + 1 > limit) {
         // Dropping control messages could corrupt receiver state. Reconnect and
         // require a new snapshot instead. Video is disposable under pressure.

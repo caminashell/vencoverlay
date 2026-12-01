@@ -22,10 +22,10 @@ See [Vencord's FAQ](https://vencord.dev/support/).
 
 The source-based installer targets Fedora 43 x86-64, GNOME Wayland and stable
 Discord Flatpak. Extract a source-based installation archive from
-[GitHub Releases](https://github.com/caminashell/vencoverlay/releases) when
-available, or build the native executable using the
-[development guide](docs/development.md). The original `v0.1.0.dev1` release uses
-a different installation procedure.
+[GitHub Releases](https://github.com/caminashell/vencoverlay/releases)
+(source-based releases begin with `v0.1.0.dev2`), or build the native
+executable using the [development guide](docs/development.md). The original
+`v0.1.0.dev1` release uses a different installation procedure.
 
 Close Discord completely and run:
 
@@ -47,11 +47,17 @@ and notifications. Optional webcam tiles require visible camera video in the
 call view; live webcam capture remains unverified. Screen shares are not
 captured, but streaming status is shown.
 
-VencOverlay runs separately from Discord and receives call state over an
-unauthenticated local connection (`127.0.0.1:6889` by default). It does not
-transmit voice audio or require a remote VencOverlay service. See the
-[technical specification](docs/technical-specification.md) for configuration,
-image handling and the local trust boundary.
+VencOverlay runs separately from Discord and receives call state over a local
+connection (127.0.0.1:6889 by default). Communication between the Vencord
+plugin and the native executable is encrypted and authenticated using mutual
+TLS 1.3. Versions 0.1.0.dev2 and earlier used plaintext TCP.
+
+TLS credentials are managed automatically by the installer and launcher. TLS
+does not protect against all software running under your user account.
+
+VencOverlay does not transmit voice audio or require a remote VencOverlay
+service. See the [technical specification](docs/technical-specification.md) for
+configuration, image handling and the local trust boundary.
 
 Report problems through [GitHub Issues](https://github.com/caminashell/vencoverlay/issues).
 

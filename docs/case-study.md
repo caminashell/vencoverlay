@@ -1,6 +1,6 @@
 # Engineering case study: VencOverlay
 
-**Milestone:** [v0.1.0.dev1](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev1), 26 November 2026
+**Milestones:** [v0.1.0.dev1](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev1) (26 November 2026), [v0.1.0.dev2](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev2) (1 December 2026), secure transport (development)
 **Role:** Project maintainer and learner
 
 ## Objective
@@ -12,7 +12,7 @@ first release targeted Fedora 43 x86-64, GNOME Wayland and Discord Flatpak with
 Vencord. Broader platform support was deliberately deferred.
 
 The design separates a TypeScript Vencord plugin from a Python GTK3/Cairo
-application communicating over local TCP. The native overlay starts with
+application communicating over local TCP, subsequently secured with mutual TLS. The native overlay starts with
 Discord, maintains voice state and hides when no voice channel is active.
 Work was organised into focused milestones with automated validation and live
 acceptance before merging to `main` and publishing.
@@ -37,8 +37,37 @@ on `127.0.0.1:6889` after Discord exited.
 
 The implementation became complex as safeguards accumulated. A subsequent
 source-based Vencord experiment demonstrated that upstream tooling can handle
-much of the patching and update work. The replacement has passed Fedora Flatpak
-installation and runtime tests; its release is pending.
+much of the patching and update work. The replacement was published as dev2 after Fedora Flatpak installation,
+update, repair, removal and extracted-package acceptance. The installer builds
+upstream Vencord locally with the plugin, removing bundled frontend binaries
+and npm source collection. Manual updates disable the upstream updater; optional
+automatic updates require explicit consent to Flatpak host execution. Removal
+restores standard Vencord and revokes only the permission the installer granted.
+
+### Secure transport
+
+Before platform expansion, the maintainer requested encryption and authentication
+between the plugin and executable. HTTPS was unnecessary because the existing
+protocol is newline-delimited JSON over TCP. Python `ssl` and Node.js `tls`
+provide mutual TLS 1.3 without another networking framework or runtime library.
+A temporary Python/Node proof of concept passed eight checks on Fedora, including
+rejection of invalid peers and stalled handshakes.
+
+The implementation retains the loopback port, protocol and reconnection logic.
+A private per-installation CA issues distinct server/client certificates; its
+signing key is discarded after generation. The managed launcher checks and
+renews credentials before startup. Launch-specific Flatpak mounts expose client
+credentials read-only and deny server credentials. Automated tests cover
+provisioning, transport rejection and lifecycle integration.
+
+The Nuitka executable built successfully. Live VM probes negotiated TLS 1.3
+with AES-256-GCM and X25519MLKEM768 using the local OpenSSL client, rejected a
+missing client certificate and rejected TLS 1.2. Main and restricted sandbox
+inspection confirmed direct filesystem isolation. Removing a client certificate
+triggered regeneration of both certificates; normal overlay use was accepted.
+These results do not establish the cipher or group used by Discord itself,
+protection against same-user software, crash-atomic renewal or quantified TLS
+performance. Final secure release packaging and review remain pending.
 
 ### Native compilation
 
@@ -49,7 +78,7 @@ diagnostic markers and passed the native runtime check. This established that
 the modified extensions were actually loaded, not merely that compilation
 succeeded. Individual Fedora RPM rebuilds were not tested.
 
-### Dependency provenance
+### Dependency provenance (historical dev1)
 
 The published `@vap/core` 0.0.12 npm package pointed to a Git revision declaring
 0.0.11 and lacking its worker-options implementation. The successor commit
@@ -60,7 +89,7 @@ despite a diagnostic. The source collector retained the corrected revision and
 original npm metadata. `fflate` 0.8.3 was pinned to its upstream tag commit, but
 its npm build was not independently reproduced.
 
-## Results
+## Results — dev1
 
 | Release measure | Result |
 |---|---|
@@ -76,7 +105,7 @@ covered startup, voice state, settings, desktop/fullscreen integration,
 shutdown, relaunch and duplicate-instance prevention. Results are historical,
 maintainer-reported and not independent certification.
 
-## Release evidence
+## Release evidence — dev1
 
 The release was built from commit
 [`41c6b6c`](https://github.com/caminashell/vencoverlay/commit/41c6b6c626c801e4cc1fe2f8d456b99845778038)
@@ -104,6 +133,28 @@ bca7d72db304e747ce4d6a97e2985e9ba20d0f5bc213e7a4953227baf31e485f  vencoverlay-0.
 The tag and assets were unsigned. Verified checksums establish artifact
 integrity, not publisher authenticity or independent reproducibility.
 
+## Source-based release — dev2
+
+The source-based integration was merged into `main` and released from commit
+[`81f1d9f`](https://github.com/caminashell/vencoverlay/commit/81f1d9f5ad9e227ff359e4d49c6cfe872b03471c).
+The change comprised 42 files, 2,206 additions and 7,276 deletions: a net
+reduction of 5,070 lines. Host validation of the packaging revision passed 226
+tests with 95% application coverage; subsequent cleanup and final validation
+also passed. The native executable, plugin source, installer and matching
+native dependency sources were distributed as two archives plus `SHA256SUMS`.
+The installation archive was approximately 11 MiB; the companion source archive
+was approximately 139 MiB. Nineteen unique native source packages were collected.
+
+The maintainer verified the extracted package, upgrade, shutdown and published
+asset checksums. Build-specific licence evidence was reviewed, with individual
+Fedora RPM rebuilds and comprehensive legal certification outside the verified
+scope. Final archive SHA-256 values:
+
+```text
+8e9b9dbdcf02ea36ca608deae054c85f66f6d78139e917584ee79ff28631c9c1  vencoverlay-0.1.0.dev2-fedora-x86_64.tar.gz
+218e424cd81d151fbf702e08bf570b86c26a72433987b32e99ea3a109be35753  vencoverlay-0.1.0.dev2-third-party-source.tar.gz
+```
+
 ## Lessons and attribution
 
 Prefer small, evidence-based changes, meaningful tests and narrow support
@@ -118,6 +169,7 @@ review, troubleshooting and documentation. The maintainer defined requirements,
 reviewed decisions, ran builds and tests, confirmed live acceptance, approved
 redistribution and published the release.
 
-See the [tagged source](https://github.com/caminashell/vencoverlay/tree/v0.1.0.dev1),
+See the tagged source for [dev1](https://github.com/caminashell/vencoverlay/tree/v0.1.0.dev1)
+and [dev2](https://github.com/caminashell/vencoverlay/tree/v0.1.0.dev2),
 [third-party source evidence](licences/third-party-source.md),
 [technical specification](technical-specification.md) and [roadmap](roadmap.md).

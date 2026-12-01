@@ -104,6 +104,7 @@ def test_installation_archive_is_self_contained(release_root: Path, tmp_path: Pa
     for name in release_package.PLUGIN:
         assert (extracted / name).read_bytes() == (release_root / name).read_bytes()
     assert (extracted / "scripts/source-build.mjs").is_file()
+    assert (extracted / "scripts/credentials.py").is_file()
     assert not (extracted / "dist/vencoverlay-vencord.zip").exists()
     assert not (extracted / ".git").exists()
     assert (extracted / "install.sh").stat().st_mode & 0o111
@@ -136,6 +137,7 @@ def test_installation_archive_is_self_contained(release_root: Path, tmp_path: Pa
     assert object_dict(manifest["native_build"])["version"] == "43"
     with zipfile.ZipFile(extracted / release_package.SOURCE) as archive:
         assert "release.sh" in archive.namelist()
+        assert "scripts/credentials.py" in archive.namelist()
         assert "src/vencoverlay/cli.py" in archive.namelist()
         assert not any(name.startswith("dist/") for name in archive.namelist())
 
@@ -504,3 +506,11 @@ def test_native_only_release_with_companion_sources(
         prefix = output.name.removesuffix(".tar.gz")
         assert f"{prefix}/{release_package.SOURCE_INDEX}" in archive.getnames()
         assert f"{prefix}/{release_package.SOURCE_NOTICES}" in archive.getnames()
+
+
+def test_source_archive_allows_provisioner_not_credentials() -> None:
+    assert release_package.source_allowed("scripts/credentials.py")
+    assert release_package.source_allowed("tests/foundation/test_credentials.py")
+    assert not release_package.source_allowed("scripts/credentials/key.pem")
+    assert not release_package.source_allowed("scripts/tls/client/key.pem")
+    assert not release_package.source_allowed("scripts/private_key.py")

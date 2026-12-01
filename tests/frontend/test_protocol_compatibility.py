@@ -1,6 +1,7 @@
 """Cross-language tests against the real TypeScript implementation (opt-in)."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -57,7 +58,7 @@ def compiled_protocol(
     return output / "protocol.js"
 
 
-def run_protocol(compiled: Path, mode: str) -> list[bytes]:
+def run_protocol(compiled: Path, mode: str, tls_root: Path | None = None) -> list[bytes]:
     result = subprocess.run(
         [
             "node",
@@ -69,6 +70,9 @@ def run_protocol(compiled: Path, mode: str) -> list[bytes]:
             str(PLUGIN / "index.ts"),
         ],
         cwd=ROOT,
+        env={**os.environ, "VENCOVERLAY_TLS_CLIENT": str(tls_root / "client")}
+        if tls_root is not None
+        else None,
         capture_output=True,
         check=False,
         timeout=30,
@@ -107,19 +111,21 @@ def test_typescript_normalisation_and_limits(compiled_protocol: Path) -> None:
     assert limits == [MAX_MESSAGE_BYTES, MAX_FRAME_BYTES, MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT]
 
 
-def test_native_ipc_rejects_invalid_payloads(compiled_protocol: Path) -> None:
-    state, frame = (parse_message(raw) for raw in run_protocol(compiled_protocol, "native"))
+def test_native_ipc_rejects_invalid_payloads(compiled_protocol: Path, tls_root: Path) -> None:
+    state, frame = (
+        parse_message(raw) for raw in run_protocol(compiled_protocol, "native", tls_root)
+    )
     assert isinstance(state, StateMessage)
     assert state.users[0].id == "2"
     assert frame == FrameMessage("2", 960, 1920, bytes((1, 2, 3)))
 
 
-def test_native_connection_lifecycle(compiled_protocol: Path) -> None:
-    run_protocol(compiled_protocol, "lifecycle")
+def test_native_connection_lifecycle(compiled_protocol: Path, tls_root: Path) -> None:
+    run_protocol(compiled_protocol, "lifecycle", tls_root)
 
 
-def test_native_reconnects_after_overlay_restart(compiled_protocol: Path) -> None:
-    run_protocol(compiled_protocol, "reconnect")
+def test_native_reconnects_after_overlay_restart(compiled_protocol: Path, tls_root: Path) -> None:
+    run_protocol(compiled_protocol, "reconnect", tls_root)
 
 
 def test_renderer_synchronises_new_connections(compiled_protocol: Path) -> None:

@@ -57,6 +57,7 @@ INPUTS = (
         "LICENSE",
         "scripts/flatpak_install.py",
         "scripts/artifacts.py",
+        "scripts/credentials.py",
     }
 )
 PAYLOAD = INPUTS | {"README.md", SOURCE}
@@ -135,7 +136,10 @@ def source_allowed(name: str) -> bool:
     parts = PurePosixPath(name).parts
     if not parts or name != PurePosixPath(name).as_posix() or name.startswith("/"):
         return False
-    if name in SOURCE_ROOTS:
+    if name in SOURCE_ROOTS or name in {
+        "scripts/credentials.py",
+        "tests/foundation/test_credentials.py",
+    }:
         return True
     if any(p.startswith(".") or p in EXCLUDED or p.endswith(".egg-info") for p in parts):
         return False

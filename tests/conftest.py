@@ -1,6 +1,11 @@
 """Shared test selection policy."""
 
+import ssl
+from pathlib import Path
+
 import pytest
+
+from scripts.credentials import provision
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -25,3 +30,20 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if item.get_closest_marker("graphical") is not None:
             item.add_marker(skip)
+
+
+@pytest.fixture(scope="session")
+def tls_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("bridge-tls") / "tls"
+    provision(root)
+    return root
+
+
+@pytest.fixture
+def tls_client(tls_root: Path) -> ssl.SSLContext:
+    directory = tls_root / "client"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_verify_locations(cafile=str(directory / "ca.pem"))
+    context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
+    return context
