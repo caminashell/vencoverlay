@@ -1,6 +1,6 @@
 # Engineering case study: VencOverlay
 
-**Milestones:** [v0.1.0.dev1](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev1) (26 November 2026), [v0.1.0.dev2](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev2) (1 December 2026), secure transport (development)
+**Milestones:** [v0.1.0.dev1](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev1) (26 November 2026), [v0.1.0.dev2](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev2) (1 December 2026), [v0.1.0.dev3](https://github.com/caminashell/vencoverlay/releases/tag/v0.1.0.dev3) (1 December 2026)
 **Role:** Project maintainer and learner
 
 ## Objective
@@ -67,7 +67,11 @@ inspection confirmed direct filesystem isolation. Removing a client certificate
 triggered regeneration of both certificates; normal overlay use was accepted.
 These results do not establish the cipher or group used by Discord itself,
 protection against same-user software, crash-atomic renewal or quantified TLS
-performance. Final secure release packaging and review remain pending.
+performance. Update and repair preserved credentials; removal deleted them and
+reinstallation generated new credentials. The tagged dev3 build passed 247 tests
+with 95% application coverage and ten packaged runtime checks in manual update
+mode. Dev3 was published after archive verification and native redistribution
+evidence review; this review is not a formal legal certification.
 
 ### Native compilation
 

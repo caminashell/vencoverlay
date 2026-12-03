@@ -1,10 +1,16 @@
-"""Verify the offline demonstration timeline and embedded image limits."""
+"""Verify the offline demonstration timeline and I420 frame limits."""
 
 import pytest
 
-from vencoverlay.demo import AVATAR_URL, FRAMES, DemoFeed, demo_avatar
+from vencoverlay.demo import AVATAR_URL, FRAME_HEIGHT, FRAME_WIDTH, FRAMES, DemoFeed, demo_avatar
 from vencoverlay.image_decode import checked_dimensions
-from vencoverlay.protocol import FrameMessage, StateMessage, ToastMessage
+from vencoverlay.protocol import (
+    StateMessage,
+    StreamState,
+    ToastMessage,
+    VideoFrameMessage,
+    video_frame_size,
+)
 
 
 class Clock:
@@ -32,13 +38,16 @@ def test_demo_cycle_and_events() -> None:
     assert first[0].users[1].live
     assert first[0].users[2].mute
     assert first[0].users[3].deaf
-    assert isinstance(first[1], FrameMessage)
+    assert first[0].stream is not None
+    assert first[0].stream == StreamState("stream:demo:b", "b")
+    assert isinstance(first[1], VideoFrameMessage)
+    assert first[1].id == first[0].stream.id
     assert not feed.messages()
     clock.now = 4.25
     next_frame = feed.messages()
     assert len(next_frame) == 1
-    assert isinstance(next_frame[0], FrameMessage)
-    assert next_frame[0].jpeg != first[1].jpeg
+    assert isinstance(next_frame[0], VideoFrameMessage)
+    assert next_frame[0].pixels != first[1].pixels
     clock.now = 8.0
     joined = feed.messages()
     assert ToastMessage("join", "Ellis joined", None) in joined
@@ -54,6 +63,7 @@ def test_demo_cycle_and_events() -> None:
     assert isinstance(idle[0], StateMessage)
     assert idle[0].channel is None
     assert not idle[0].users
+    assert idle[0].stream is None
     clock.now = 40.0
     restarted = feed.messages()
     assert isinstance(restarted[0], StateMessage)
@@ -62,8 +72,8 @@ def test_demo_cycle_and_events() -> None:
 
 
 def test_demo_images_match_protocol_limits() -> None:
-    assert checked_dimensions(demo_avatar(AVATAR_URL), jpeg=False) == (64, 64)
+    assert checked_dimensions(demo_avatar(AVATAR_URL)) == (64, 64)
     for frame in FRAMES:
-        assert checked_dimensions(frame, jpeg=True) == (160, 90)
+        assert len(frame) == video_frame_size(FRAME_WIDTH, FRAME_HEIGHT)
     with pytest.raises(ValueError, match="Unknown demo avatar"):
         demo_avatar("https://example.invalid/avatar.png")

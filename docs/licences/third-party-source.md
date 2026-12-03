@@ -58,6 +58,14 @@ Inspect the new Nuitka report and native inventory for `_ssl`, linked TLS
 libraries and their exact source identities before publishing a secure release.
 Do not assume the previous evidence covers a new executable.
 
+## GPU playback dependencies
+
+The GStreamer shared libraries and plugins are system-provided. Gst and GstVideo
+introspection data included in the onefile payload must appear in the native
+licence inventory with their exact Fedora source RPMs. Regenerate the evidence
+and corresponding-source archive for the new executable; the earlier inventory
+is not sufficient.
+
 ## Review scope
 
 This document supplements the original notices; it is not legal certification.

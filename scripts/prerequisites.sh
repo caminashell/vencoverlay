@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared Fedora development checks. Sourcing this file performs no actions.
-SYSTEM_PACKAGES=(openssl python3 python3-devel gcc gcc-c++ make git patchelf pkgconf-pkg-config glib2-devel gobject-introspection-devel cairo-devel cairo-gobject-devel gtk3 pango gdk-pixbuf2)
+SYSTEM_PACKAGES=(openssl python3 python3-devel gcc gcc-c++ make git patchelf pkgconf-pkg-config glib2-devel gobject-introspection-devel cairo-devel cairo-gobject-devel gtk3 pango gdk-pixbuf2 gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good-gtk)
 OPTIONAL_PACKAGES=(gtk-layer-shell gtk-layer-shell-devel xorg-x11-server-Xwayland)
 log() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -56,11 +56,20 @@ check_environment() {
 import sys
 import gi
 import cairo
-for namespace, version in (("Gtk", "3.0"), ("Gdk", "3.0"), ("GdkPixbuf", "2.0"), ("Pango", "1.0"), ("PangoCairo", "1.0")):
+for namespace, version in (("Gtk", "3.0"), ("Gdk", "3.0"), ("GdkPixbuf", "2.0"), ("Pango", "1.0"), ("PangoCairo", "1.0"), ("Gst", "1.0"), ("GstVideo", "1.0")):
     gi.require_version(namespace, version)
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo
+from gi.repository import Gdk, GdkPixbuf, GLib, Gst, GstVideo, Gtk, Pango, PangoCairo
 # Do not initialise a display or create a window.
 print("Python:", sys.version.split()[0], "GTK:", Gtk.get_major_version(), "Cairo:", cairo.cairo_version_string())
+Gst.init(None)
+if Gst.version()[:2] < (1, 20):
+    raise SystemExit("GStreamer 1.20 or newer is required")
+print(Gst.version_string())
+for name in ("appsrc", "glupload", "glcolorconvert", "glshader", "glsinkbin", "gtkglsink"):
+    factory = Gst.ElementFactory.find(name)
+    if factory is None or factory.load() is None:
+        raise SystemExit(f"Missing GStreamer element: {name}; run ./setup.sh")
+    print(f"GStreamer element available: {name}")
 try:
     gi.require_version("GtkLayerShell", "0.1")
     from gi.repository import GtkLayerShell

@@ -9,17 +9,20 @@ import { readFileSync } from "fs";
 import { isAbsolute, join } from "path";
 import { connect, TLSSocket } from "tls";
 
-import { ControlMessage, DEFAULT_PORT, isFramePayload, isPort, MAX_MESSAGE_BYTES, serialiseControl, serialiseFrame } from "./protocol";
+import { ControlMessage, DEFAULT_PORT, isPort, MAX_MESSAGE_BYTES, RawVideoFormat, serialiseControl, serialiseVideoHeader } from "./protocol";
 
 const RETRY_MS = 2000;
 const CONNECT_TIMEOUT_MS = 5000;
-const MAX_FRAME_BUFFER = 4 * 1024 * 1024;
 const MAX_CONTROL_BUFFER = MAX_MESSAGE_BYTES + 1;
 
 let socket: TLSSocket | null = null;
+let pendingControlBytes = 0;
 let active = false;
 let connected = false;
 let synchronised = false;
+let applicationVersion: string | null = null;
+let binaryVideo = false;
+let rawVideo = false;
 let epoch = 0;
 let port = DEFAULT_PORT;
 let retry: ReturnType<typeof setTimeout> | null = null;
@@ -30,7 +33,10 @@ function cancelConnection() {
     retry = null;
     const previous = socket;
     socket = null;
+    pendingControlBytes = 0;
     connected = synchronised = false;
+    applicationVersion = null;
+    binaryVideo = rawVideo = false;
     previous?.destroy();
 }
 
@@ -83,13 +89,42 @@ function openConnection() {
         clearTimeout(deadline);
         if (socket !== current) return;
         socket = null;
+        pendingControlBytes = 0;
         connected = synchronised = false;
+        applicationVersion = null;
+        binaryVideo = rawVideo = false;
         if (active) {
             reportFailure();
             scheduleRetry();
         }
     });
-    current.on("data", () => { /* The overlay never sends data. */ });
+    let greeting = "";
+    let greetingComplete = false;
+    current.on("data", (chunk: Buffer) => {
+        if (socket !== current || !connected || greetingComplete) return;
+        const end = chunk.indexOf(10);
+        const length = end === -1 ? chunk.length : end;
+        if (greeting.length + length > 256) {
+            greetingComplete = true;
+            greeting = "";
+            return;
+        }
+        greeting += chunk.subarray(0, length).toString("latin1");
+        if (end === -1) return;
+        greetingComplete = true;
+        try {
+            const message: unknown = JSON.parse(greeting);
+            if (message && typeof message === "object" && "t" in message && message.t === "version" &&
+                "version" in message && typeof message.version === "string" && /^[0-9][0-9A-Za-z.+!-]{0,63}$/.test(message.version)) {
+                applicationVersion = message.version;
+                binaryVideo = "video" in message && message.video === "i420";
+                rawVideo = binaryVideo && "rawVideo" in message && message.rawVideo === true;
+            }
+        } catch {
+            // Older or malformed greetings do not prevent overlay operation.
+        }
+        greeting = "";
+    });
 }
 
 export function start(_: IpcMainInvokeEvent, newPort: number) {
@@ -112,20 +147,31 @@ export function connectionStatus() {
     return connected && socket && !socket.destroyed ? epoch : null;
 }
 
+export function versionStatus() {
+    const isConnected = connectionStatus() !== null;
+    return {
+        connected: isConnected,
+        connecting: !isConnected && socket !== null && !socket.destroyed,
+        protocol: isConnected ? socket?.getProtocol() ?? null : null,
+        version: isConnected ? applicationVersion : null,
+    };
+}
+
 function currentSocket(expectedEpoch: number): TLSSocket | null {
     return active && connected && Number.isSafeInteger(expectedEpoch) && expectedEpoch === connectionStatus() && socket?.writable ? socket : null;
 }
 
-function write(current: TLSSocket, line: string, limit: number, control: boolean) {
-    if (current.writableLength + Buffer.byteLength(line, "utf8") + 1 > limit) {
-        // Dropping control messages could corrupt receiver state. Reconnect and
-        // require a new snapshot instead. Video is disposable under pressure.
-        if (control) current.destroy();
+function writeControl(current: TLSSocket, line: string) {
+    const size = Buffer.byteLength(line, "utf8") + 1;
+    if (pendingControlBytes + size > MAX_CONTROL_BUFFER) {
+        current.destroy();
         return false;
     }
+    pendingControlBytes += size;
     try {
-        // false from write() means accepted but backpressured, not rejected.
-        current.write(line + "\n");
+        current.write(line + "\n", () => {
+            if (socket === current) pendingControlBytes -= size;
+        });
         return true;
     } catch {
         current.destroy();
@@ -138,21 +184,29 @@ export function send(_: IpcMainInvokeEvent, message: ControlMessage, expectedEpo
     if (!current) return false;
     const line = serialiseControl(message);
     if (line === null || (!synchronised && message.t !== "state")) return false;
-    if (!write(current, line, MAX_CONTROL_BUFFER, true)) return false;
+    if (!writeControl(current, line)) return false;
     if (message.t === "state") synchronised = true;
     return true;
 }
 
-export function canSendFrame(_: IpcMainInvokeEvent, expectedEpoch: number) {
+export function canSendVideoFrame(_: IpcMainInvokeEvent, expectedEpoch: number) {
     const current = currentSocket(expectedEpoch);
-    return !!current && synchronised && current.writableLength < MAX_FRAME_BUFFER;
+    return !!current && synchronised && binaryVideo && current.writableLength === 0;
 }
 
-export function sendFrame(_: IpcMainInvokeEvent, id: string, jpeg: Uint8Array, w: number, h: number, expectedEpoch: number) {
+export function sendVideoFrame(_: IpcMainInvokeEvent, id: string, pixels: Uint8Array, w: number, h: number, expectedEpoch: number, format: RawVideoFormat = "I420") {
     const current = currentSocket(expectedEpoch);
-    if (!current || !synchronised || current.writableLength >= MAX_FRAME_BUFFER || !isFramePayload(id, jpeg, w, h)) return false;
-    const line = serialiseFrame(id, jpeg, w, h, bytes => Buffer.from(bytes).toString("base64"));
-    return line !== null && write(current, line, MAX_FRAME_BUFFER, false);
+    if (!current || !synchronised || !binaryVideo || current.writableLength !== 0) return false;
+    if (format !== "I420" && !rawVideo) return false;
+    const header = serialiseVideoHeader(id, pixels, w, h, format);
+    if (header === null) return false;
+    try {
+        current.write(Buffer.concat([header, pixels]));
+        return true;
+    } catch {
+        current.destroy();
+        return false;
+    }
 }
 
 export function disconnect() {

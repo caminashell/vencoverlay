@@ -15,7 +15,7 @@ class Clock:
 
 
 def user(uid: str = "a") -> Participant:
-    return Participant(uid, uid, None, False, False, False, False, False, False, False)
+    return Participant(uid, uid, None, False, False, False, False, False, False)
 
 
 def join(state: OverlayState, *users: Participant) -> None:
@@ -38,7 +38,7 @@ def test_order_and_animation_preserved() -> None:
     assert "a" not in state.people
 
 
-def test_speaking_hold_and_video() -> None:
+def test_speaking_hold_and_silent_streamer() -> None:
     clock = Clock()
     state = OverlayState(clock=clock)
     state.preferences = replace(state.preferences, only_speaking=True)
@@ -56,8 +56,8 @@ def test_speaking_hold_and_video() -> None:
     clock.now = 2.0
     assert state.tick()
     assert person.glow == pytest.approx(0.35)
-    join(state, replace(user(), video=True))
-    assert state.wants_visible(person, clock.now)
+    join(state, replace(user(), live=True))
+    assert not state.wants_visible(person, clock.now)
 
 
 def test_toast_limit_and_expiry() -> None:

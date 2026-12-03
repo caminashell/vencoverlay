@@ -2,12 +2,14 @@ import json
 import os
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from scripts import credentials
 from scripts import flatpak_install as installer
+from scripts.plugin_modal import MODAL, REPOSITORY
 
 
 @pytest.fixture
@@ -78,8 +80,9 @@ def test_install_repair_update_remove(
 
     monkeypatch.setattr(installer, "host_execution_allowed", host_execution_allowed)
 
-    def build(target: installer.Paths, plugin: Path | None) -> None:
-        operations.append("build" if plugin is not None else "update")
+    def build(target: installer.Paths, plugin: Path) -> None:
+        assert plugin == installer.ROOT / "plugin/vencoverlay"
+        operations.append("build")
         fake_build(target.source, automatic=mode != "manual")
 
     def inject(target: installer.Discord, p: installer.Paths, *, standard: bool = False) -> None:
@@ -139,8 +142,26 @@ def test_install_repair_update_remove(
     installer.operate(paths, discord, "repair")
     assert operations[-1] == "inject"
     assert operations.count("build") == 1
+    original_policy = paths.update_policy.read_bytes()
+    original_credentials = {p: p.read_bytes() for p in paths.tls.rglob("*.pem")}
+    binary.write_text("updated overlay")
+
+    def invalid_binary() -> Path:
+        raise ValueError("Native build inputs changed")
+
+    with monkeypatch.context() as context:
+        context.setattr(installer, "native_executable", invalid_binary)
+        with pytest.raises(ValueError, match="Native build inputs changed"):
+            installer.operate(paths, discord, "update")
+    assert (paths.host / "vencoverlay").read_bytes() == b"overlay"
+    assert operations.count("build") == 1
+
     installer.operate(paths, discord, "update")
-    assert operations[-1] == "update"
+    assert operations[-1] == "build"
+    assert (paths.host / "vencoverlay").read_bytes() == b"updated overlay"
+    assert paths.update_policy.read_bytes() == original_policy
+    assert all(p.read_bytes() == data for p, data in original_credentials.items())
+    assert settings.read_bytes() == original_settings
     assert operations.count("inject") == 2
     assert (paths.tls / "client/ca.pem").read_bytes() == original_ca
     (paths.tls / "client/key.pem").unlink()
@@ -207,6 +228,7 @@ def test_build_failure_preserves_previous_runtime(
     installation: tuple[installer.Paths, installer.Discord],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    plugin_modal_source: str,
 ) -> None:
     paths, _ = installation
     fake_build(paths.source)
@@ -216,8 +238,11 @@ def test_build_failure_preserves_previous_runtime(
     (target / "index.ts").write_text("original plugin")
     plugin = tmp_path / "plugin"
     plugin.mkdir()
-    (plugin / "index.ts").write_text("new plugin")
+    (plugin / "index.ts").write_text("new plugin __VENCOVERLAY_VERSION__")
     original = paths.patcher.read_bytes()
+    modal = paths.source / MODAL
+    modal.parent.mkdir(parents=True)
+    modal.write_text(plugin_modal_source)
 
     def check_checkout(_source: Path) -> None:
         pass
@@ -231,6 +256,7 @@ def test_build_failure_preserves_previous_runtime(
     def run(*args: str, cwd: Path | None = None) -> None:
         assert cwd == paths.source
         if args == ("pnpm", "build"):
+            assert REPOSITORY in modal.read_text()
             paths.patcher.write_text("partial build")
             raise subprocess.CalledProcessError(1, args)
 
@@ -239,6 +265,7 @@ def test_build_failure_preserves_previous_runtime(
         installer.build(paths, plugin)
     assert paths.patcher.read_bytes() == original
     assert (target / "index.ts").read_text() == "original plugin"
+    assert modal.read_text() == plugin_modal_source
 
 
 def test_launcher_preserves_arguments_and_stops_overlay(
@@ -308,11 +335,12 @@ def test_launcher_preserves_arguments_and_stops_overlay(
 
 
 @pytest.mark.parametrize("automatic", [True, False])
-def test_managed_clone_updates_without_replacing_plugin(
+def test_managed_clone_updates_with_replacement_plugin(
     installation: tuple[installer.Paths, installer.Discord],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     automatic: bool,
+    plugin_modal_source: str,
 ) -> None:
     paths, _ = installation
     upstream = tmp_path / "upstream"
@@ -326,6 +354,9 @@ def test_managed_clone_updates_without_replacing_plugin(
     git("config", "user.name", "Test")
     (upstream / ".gitignore").write_text("dist/\nsrc/userplugins/\n")
     (upstream / "package.json").write_text("{}")
+    modal = upstream / MODAL
+    modal.parent.mkdir(parents=True)
+    modal.write_text(plugin_modal_source)
     git("add", ".")
     git("commit", "-qm", "initial")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
@@ -333,7 +364,7 @@ def test_managed_clone_updates_without_replacing_plugin(
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", installer.UPSTREAM)
     plugin = tmp_path / "plugin"
     plugin.mkdir()
-    (plugin / "index.ts").write_text("plugin")
+    (plugin / "index.ts").write_text("plugin __VENCOVERLAY_VERSION__")
     paths.host.mkdir(parents=True)
     paths.update_policy.write_text("automatic\n" if automatic else "manual\n")
     real_run = installer.run
@@ -344,17 +375,25 @@ def test_managed_clone_updates_without_replacing_plugin(
         elif args[:2] == ("pnpm", "build"):
             assert cwd == paths.source
             assert args[2:] == (() if automatic else ("--disable-updater",))
+            assert REPOSITORY in (paths.source / MODAL).read_text()
             fake_build(paths.source, automatic=automatic)
 
     monkeypatch.setattr(installer, "run", run)
     installer.build(paths, plugin)
     (upstream / "package.json").write_text('{"version":"2"}')
     git("commit", "-qam", "update")
-    installer.build(paths, None)
+    (plugin / "index.ts").write_text("updated plugin __VENCOVERLAY_VERSION__")
+    installer.build(paths, plugin)
     assert installer.query("git", "-C", str(paths.source), "rev-parse", "HEAD") == git(
         "rev-parse", "HEAD"
     )
-    assert (paths.source / "src/userplugins/vencoverlay/index.ts").read_text() == "plugin"
+    with (installer.ROOT / "pyproject.toml").open("rb") as stream:
+        project = installer.object_dict(tomllib.load(stream)["project"])
+    expected = installer.string(project["version"])
+    installed = paths.source / "src/userplugins/vencoverlay/index.ts"
+    assert installed.read_text() == f"updated plugin {expected}"
+    assert (plugin / "index.ts").read_text() == "updated plugin __VENCOVERLAY_VERSION__"
+    assert (paths.source / MODAL).read_text() == plugin_modal_source
 
 
 @pytest.mark.parametrize(

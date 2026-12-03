@@ -2,8 +2,7 @@ import os
 from pathlib import Path
 from time import monotonic, sleep, time
 
-from vencoverlay.image_cache import AvatarCache, WebcamFrames
-from vencoverlay.protocol import FrameMessage
+from vencoverlay.image_cache import AvatarCache
 
 
 def wait_for_avatar(cache: AvatarCache[bytes]) -> None:
@@ -53,23 +52,6 @@ def test_avatar_failure(tmp_path: Path) -> None:
         assert not cache.poll()
     finally:
         cache.close()
-
-
-def test_webcam_lifecycle() -> None:
-    now = 0.0
-    frames = WebcamFrames(lambda message: message.jpeg, clock=lambda: now, capacity=1)
-    assert not frames.apply(FrameMessage("a", 1, 1, b"a"), set())
-    assert frames.apply(FrameMessage("a", 1, 1, b"a"), {"a"})
-    assert frames.apply(FrameMessage("a", 1, 1, b"b"), {"a"})
-    assert frames.get("a") == b"b"
-    now = 4.0
-    assert frames.get("a") is None
-    assert frames.prune({"a"})
-    assert frames.apply(FrameMessage("a", 1, 1, b"a"), {"a"})
-    assert frames.prune(set())
-    assert frames.apply(FrameMessage("a", 1, 1, b"a"), {"a"})
-    frames.clear()
-    assert frames.get("a") is None
 
 
 def test_disk_eviction(tmp_path: Path) -> None:

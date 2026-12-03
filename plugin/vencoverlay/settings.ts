@@ -7,27 +7,26 @@
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { makeRange, OptionType } from "@utils/types";
 
-import { DEFAULT_FRAME_RATE, DEFAULT_PORT, DEFAULT_PREFERENCES, FRAME_RATES, normaliseBoolean, normaliseFrameRate, normalisePort, normalisePreferences, PREFERENCE_LIMITS, Preferences } from "./protocol";
+import { DEFAULT_PORT, DEFAULT_PREFERENCES, DEFAULT_STREAM_FRAME_RATE, FRAME_RATES, normaliseBoolean, normaliseFrameRate, normalisePort, normalisePreferences, PREFERENCE_LIMITS, Preferences } from "./protocol";
 
 const LOCAL_DEFAULTS = {
     showSelf: true,
-    showOwnWebcam: true,
+    showStreams: false,
     toasts: true,
 } as const;
 
 interface SettingsCallbacks {
     appearance(): void;
-    webcam(): void;
-    frameRate(fps: number): void;
+    streamFrameRate(fps: number): void;
     port(port: number): void;
 }
 
 interface EffectiveSettings {
     preferences: Preferences;
     showSelf: boolean;
-    showOwnWebcam: boolean;
+    showStreams: boolean;
     toasts: boolean;
-    webcamFps: number;
+    streamFps: number;
     port: number;
 }
 
@@ -44,15 +43,29 @@ export function readSettings(value: unknown): EffectiveSettings {
             showNames: s.showNames,
             avatarSize: s.avatarSize,
             onlySpeaking: s.showOnlySpeaking,
-            showWebcams: s.showWebcams,
-            webcamWidth: s.webcamWidth,
+            streamPosition: s.streamPosition,
+            streamWidth: s.streamWidth,
+            streamOpacity: s.streamOpacity,
+            streamListPosition: s.streamListPosition,
         }),
         showSelf: normaliseBoolean(s.showSelf, LOCAL_DEFAULTS.showSelf),
-        showOwnWebcam: normaliseBoolean(s.showOwnWebcam, LOCAL_DEFAULTS.showOwnWebcam),
+        showStreams: normaliseBoolean(s.showStreams, LOCAL_DEFAULTS.showStreams),
         toasts: normaliseBoolean(s.toasts, LOCAL_DEFAULTS.toasts),
-        webcamFps: normaliseFrameRate(s.webcamFps),
+        streamFps: normaliseFrameRate(s.streamFps),
         port: normalisePort(s.port),
     };
+}
+
+export function filterDisplayName(name: string, pattern: unknown, regex: unknown): string {
+    if (typeof pattern !== "string" || !pattern) return name;
+    try {
+        const filtered = regex === true
+            ? name.replace(new RegExp(pattern, "g"), "")
+            : name.split(pattern).join("");
+        return filtered === name ? name : filtered.trim().replace(/\s+/g, " ") || name;
+    } catch {
+        return name;
+    }
 }
 
 export function createSettings(callbacks: SettingsCallbacks) {
@@ -76,6 +89,18 @@ export function createSettings(callbacks: SettingsCallbacks) {
                 { label: "Only while speaking", value: "speaking" },
                 { label: "Never", value: "never" },
             ],
+            onChange: callbacks.appearance,
+        },
+        nameRemovalPattern: {
+            type: OptionType.STRING,
+            description: "Text to remove from displayed participant names (empty disables filtering)",
+            default: "",
+            onChange: callbacks.appearance,
+        },
+        nameRemovalRegex: {
+            type: OptionType.BOOLEAN,
+            description: "Treat the name removal pattern as a regular expression (invalid patterns are ignored)",
+            default: false,
             onChange: callbacks.appearance,
         },
         avatarSize: {
@@ -122,7 +147,7 @@ export function createSettings(callbacks: SettingsCallbacks) {
         },
         showOnlySpeaking: {
             type: OptionType.BOOLEAN,
-            description: "Only show speaking participants and participants with an active webcam",
+            description: "Only show speaking participants",
             default: DEFAULT_PREFERENCES.onlySpeaking,
             onChange: callbacks.appearance,
         },
@@ -130,35 +155,57 @@ export function createSettings(callbacks: SettingsCallbacks) {
             type: OptionType.BOOLEAN,
             description: "Show yourself in the overlay",
             default: LOCAL_DEFAULTS.showSelf,
-            onChange: callbacks.webcam,
+            onChange: callbacks.appearance,
         },
-        showWebcams: {
+        showStreams: {
             type: OptionType.BOOLEAN,
-            description: "Show participant webcams (keep the Discord call view open; screen shares are excluded)",
-            default: DEFAULT_PREFERENCES.showWebcams,
-            onChange: callbacks.webcam,
+            description: "Show one watched remote screen share (experimental)",
+            default: LOCAL_DEFAULTS.showStreams,
         },
-        showOwnWebcam: {
-            type: OptionType.BOOLEAN,
-            description: "Show your own webcam preview (requires Show webcams and Show yourself)",
-            default: LOCAL_DEFAULTS.showOwnWebcam,
-            onChange: callbacks.webcam,
+        streamPosition: {
+            type: OptionType.SELECT,
+            description: "Screen share position on the selected monitor",
+            options: [
+                { label: "Top left", value: "top-left" },
+                { label: "Top right", value: DEFAULT_PREFERENCES.streamPosition, default: true },
+                { label: "Bottom left", value: "bottom-left" },
+                { label: "Bottom right", value: "bottom-right" },
+                { label: "Left middle", value: "middle-left" },
+                { label: "Right middle", value: "middle-right" },
+            ],
+            onChange: callbacks.appearance,
         },
-        webcamFps: {
+        streamListPosition: {
+            type: OptionType.SELECT,
+            description: "Preferred participant list position when sharing the thumbnail position",
+            options: [
+                { label: "Above thumbnail", value: "above" },
+                { label: "Below thumbnail", value: DEFAULT_PREFERENCES.streamListPosition, default: true },
+            ],
+            onChange: callbacks.appearance,
+        },
+        streamWidth: {
             type: OptionType.SLIDER,
-            description: "Maximum webcam frames per second (lower values reduce capture work)",
-            default: DEFAULT_FRAME_RATE,
+            description: "Screen share width in pixels before overlay scaling",
+            default: DEFAULT_PREFERENCES.streamWidth,
+            markers: [PREFERENCE_LIMITS.streamWidth[0], DEFAULT_PREFERENCES.streamWidth, 480, PREFERENCE_LIMITS.streamWidth[1]],
+            stickToMarkers: true,
+            onChange: callbacks.appearance,
+        },
+        streamOpacity: {
+            type: OptionType.SLIDER,
+            description: "Screen share video opacity (lower values are more transparent)",
+            default: DEFAULT_PREFERENCES.streamOpacity,
+            markers: makeRange(...PREFERENCE_LIMITS.streamOpacity, 0.1),
+            onChange: callbacks.appearance,
+        },
+        streamFps: {
+            type: OptionType.SLIDER,
+            description: "Maximum screen share frames per second",
+            default: DEFAULT_STREAM_FRAME_RATE,
             markers: [...FRAME_RATES],
             stickToMarkers: true,
-            onChange: v => callbacks.frameRate(normaliseFrameRate(v)),
-        },
-        webcamWidth: {
-            type: OptionType.SLIDER,
-            description: "Webcam tile width in pixels before overlay scaling",
-            default: DEFAULT_PREFERENCES.webcamWidth,
-            markers: [PREFERENCE_LIMITS.webcamWidth[0], 200, 240, DEFAULT_PREFERENCES.webcamWidth, 320, 400, PREFERENCE_LIMITS.webcamWidth[1]],
-            stickToMarkers: true,
-            onChange: callbacks.webcam,
+            onChange: v => callbacks.streamFrameRate(normaliseFrameRate(v)),
         },
         toasts: {
             type: OptionType.BOOLEAN,

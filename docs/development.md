@@ -17,6 +17,13 @@ cd vencoverlay
 
 Close Discord and any running overlay before graphical tests. Setup offers
 missing Fedora dependencies and synchronises the locked Python dependencies.
+GStreamer uses the system `gstreamer1`, `gstreamer1-plugins-base` and
+`gstreamer1-plugins-good-gtk` packages. Setup checks the GI namespaces and
+loads the three required element factories without opening a window.
+The onefile build includes the GStreamer GI typelibs but leaves GStreamer shared
+libraries and plugins system-provided, using the same compatible Fedora stack.
+The compilation report verifies this boundary. Bundled typelibs remain covered
+by the existing native licence inventory and corresponding-source process.
 The native executable is `dist/vencoverlay`; the frontend is built in
 `build/vencord-dev/source/dist/`. These commands do not modify Discord.
 
@@ -24,7 +31,10 @@ Edit `plugin/vencoverlay/`, not the generated copy in Vencord's `src/userplugins
 Frontend setup tracks upstream `main` and installs frozen dependencies. Validation
 does not fetch updates or install dependencies. The development build checks the
 same upstream production configuration as the installer and retains Vencord's
-updater. Move an old detached development checkout aside before setup.
+updater. The build temporarily enables the upstream plugin modal controls for
+VencOverlay and restores the upstream source afterwards. An incompatible modal
+causes validation or the build to fail rather than silently applying an invalid change.
+Move an old detached development checkout aside before setup.
 
 Use the [installation guide](release-installation.md) for VM installation tests.
 
@@ -78,7 +88,10 @@ uv run --locked --no-sync --offline vencoverlay --demo
 ./dist/vencoverlay --demo
 ```
 
-The demo uses synthetic data without Discord or network downloads. Ctrl+C
+The demo uses synthetic I420 video and voice data without Discord or network
+downloads. `--check-runtime` constructs and releases the GPU pipeline without
+mapping the window or opening the listener; it does not verify actual rendering.
+Use the graphical tests and compiled demo to verify frame presentation. Ctrl+C
 stops it; on Linux, `SIGUSR1` toggles visibility. The native executable requires
 compatible system libraries. Do not run multiple normal instances on port 6889. Normal mode needs installed
 server credentials; use the managed launcher for normal operation. Stop any

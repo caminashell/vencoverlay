@@ -3,17 +3,17 @@
 ## Current priority
 
 Source-based Vencord integration and native-only packaging were released in
-`0.1.0.dev2`. Before native Discord support, introduce mutually authenticated
-TLS on the existing loopback connection. Preserve NDJSON, the configurable port
-and existing reconnect behaviour; do not fall back to plaintext.
+`0.1.0.dev2`; mutually authenticated TLS 1.3 was released in `0.1.0.dev3`.
+Before native Discord support and platform expansion:
 
-Python/Node.js interoperability, credential provisioning and transport tests
-have passed. The secure-transport branch also passed Fedora 43 system Flatpak
-installation, compiled TLS authentication and direct sandbox credential access
-checks. Missing certificate recovery and normal overlay operation were observed.
-The published `0.1.0.dev2` release still uses plaintext TCP. Final review,
-credential lifecycle acceptance and secure release packaging precede platform
-expansion.
+- Version display, TLS status and installer upgrade behaviour accepted in development.
+- Received screen/window-sharing capture feasibility demonstrated in host/VM probes.
+- Screen-sharing playback and display controls accepted on the host.
+- Screen-sharing regression and performance validation accepted with qualifications;
+  see [performance validation](performance-validation.md). Further optimisation is deferred.
+- Temporary benchmark diagnostics removed; raw-format/4K compatibility, transport
+  stability, thumbnail resizing and rounded corners accepted in host use.
+- Complete final validation and release packaging.
 
 ## Planned compatibility
 
@@ -62,17 +62,17 @@ across Linux distributions. Build releases from reviewed, clean `main` commits.
 
 ## Stream thumbnails
 
-Investigate replacing webcam tiles with stream thumbnails independently of
-platform work. Prefer authorised Discord preview images (see
-[BiggerStreamPreview](https://vencord.dev/plugins/BiggerStreamPreview)), then
-frames from streams the user already watches. Investigate unwatched previews
-without automatically subscribing to streams. Respect existing access and
-preview privacy settings; do not capture unrelated video.
-
-Verify stream identity, multiple streams, refresh rate, resource limits, stale
-frame removal, reconnects, settings migration and protocol compatibility. Keep
-webcam support until a replacement is proven. If infeasible, retain it and
-record the limitation.
+The first experimental implementation renders one already-watched remote screen
+share at up to 640 pixels wide and a configurable 5–30 FPS using binary raw video over
+the existing authenticated TLS connection and GPU playback. Sources up to 4K UHD
+are accepted and reduced to the configured thumbnail width before transmission
+when wider than the thumbnail.
+Matching voice/stream anchors stack according to the list position preference
+and adapt to speaker transitions; stream opacity is independently adjustable.
+It is opt-in; webcam overlay functionality has been removed. Screen-sharing
+regression acceptance and performance measurements are recorded in the
+[performance validation report](performance-validation.md). Multiple streams and unwatched previews are outside the
+prototype; do not automatically subscribe to streams or capture unrelated video.
 
 ## Acceptance criteria
 

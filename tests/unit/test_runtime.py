@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -18,28 +18,29 @@ from vencoverlay import runtime
 from vencoverlay.backend import Backend, BackendSelection
 from vencoverlay.config import Configuration
 from vencoverlay.demo import DemoFeed
-from vencoverlay.image_cache import AvatarCache, WebcamFrames
+from vencoverlay.image_cache import AvatarCache
 from vencoverlay.image_decode import Pixbuf
 from vencoverlay.overlay_state import OverlayState
 from vencoverlay.paths import resolve_paths
 from vencoverlay.protocol import (
     Channel,
-    FrameMessage,
     Message,
     Participant,
     SpeakingMessage,
     StateMessage,
+    StreamState,
     ToastMessage,
+    VideoFrameMessage,
 )
 from vencoverlay.renderer import DrawingAPI, OverlayRenderer
 from vencoverlay.runtime import (
     MAX_PENDING_CONTROLS,
-    MAX_PENDING_FRAMES,
     MessageInbox,
     RuntimeController,
     run_runtime,
 )
 from vencoverlay.server import CommunicationServer
+from vencoverlay.video import GpuVideo
 from vencoverlay.window import WindowController
 
 
@@ -78,16 +79,17 @@ class Clock:
         return self.now
 
 
-def snapshot(channel: str | None = "voice", *, video: bool = True) -> StateMessage:
+def snapshot(channel: str | None = "voice", *, streaming: bool = True) -> StateMessage:
     return StateMessage(
         Channel(channel, "Voice", None, None) if channel is not None else None,
-        (Participant("a", "Alice", None, False, False, False, False, False, video, False),),
+        (Participant("a", "Alice", None, False, False, False, False, False, streaming),),
         OverlayState().preferences,
+        StreamState("stream:a:43", "a") if streaming and channel is not None else None,
     )
 
 
-def frame(uid: str = "a", data: bytes = b"jpeg") -> FrameMessage:
-    return FrameMessage(uid, 1, 1, data)
+def frame(uid: str = "stream:a:43", data: bytes = b"\x80\x80\x80") -> VideoFrameMessage:
+    return VideoFrameMessage(uid, 1, 1, data)
 
 
 def test_inbox_coalesces_frames_preserving_control_order() -> None:
@@ -98,29 +100,34 @@ def test_inbox_coalesces_frames_preserving_control_order() -> None:
     inbox.put(state)
     inbox.put(frame())
     inbox.put(speaking)
-    latest = frame(data=b"latest")
+    latest = frame(data=b"\x81\x80\x80")
     inbox.put(latest)
     assert inbox.drain() == (state, speaking, latest)
 
 
-def test_inbox_bounds_frames_and_drain_work() -> None:
+def test_inbox_retains_only_latest_selected_frame() -> None:
     inbox = MessageInbox()
-    inbox.put(snapshot())
-    for i in range(MAX_PENDING_FRAMES + 3):
+    state = snapshot()
+    inbox.put(state)
+    for i in range(32):
         inbox.put(frame(str(i)))
-    first = inbox.drain()
-    assert first == (snapshot(), frame("3"), frame("4"))
-    remaining = (*inbox.drain(), *inbox.drain(), *inbox.drain())
-    assert remaining == tuple(frame(str(i)) for i in range(5, MAX_PENDING_FRAMES + 3))
+        inbox.put(frame(data=bytes([i, 128, 128])))
+    assert inbox.drain() == (state, frame(data=bytes([31, 128, 128])))
     assert not inbox.drain()
 
 
-def test_inbox_disconnect_and_channel_change_are_barriers() -> None:
+def test_inbox_disconnect_and_selection_changes_are_barriers() -> None:
     inbox = MessageInbox()
-    inbox.put(snapshot())
+    state = snapshot()
+    inbox.put(state)
     inbox.put(frame())
+    replacement = replace(state, stream=StreamState("stream:b", "a"))
+    inbox.put(replacement)
+    inbox.put(frame())
+    assert inbox.drain() == (state, replacement)
+    inbox.put(frame("stream:b"))
     inbox.put(snapshot("other"))
-    assert inbox.drain() == (snapshot(), snapshot("other"))
+    assert inbox.drain() == (snapshot("other"),)
     inbox.put(frame())
     inbox.disconnect()
     inbox.put(SpeakingMessage("a", True))
@@ -142,12 +149,15 @@ def test_inbox_recovers_from_control_overload() -> None:
 
 
 @pytest.fixture
-def controller(tmp_path: Path) -> Generator[tuple[RuntimeController, Surface, Clock]]:
+def controller(
+    tmp_path: Path, player: tuple[GpuVideo, Mock, Mock, Mock, Mock, Mock]
+) -> Generator[tuple[RuntimeController, Surface, Clock]]:
     clock = Clock()
     state = OverlayState(clock=clock)
     surface = Surface()
     avatars = AvatarCache[Pixbuf](tmp_path, lambda _data: Image())
-    frames = WebcamFrames[Pixbuf](lambda _message: Image(), clock=clock)
+    frames, _, _, _, _, gpu_clock = player
+    gpu_clock.side_effect = clock
     renderer = OverlayRenderer(
         Configuration(),
         state,
@@ -161,6 +171,7 @@ def controller(tmp_path: Path) -> Generator[tuple[RuntimeController, Surface, Cl
     try:
         yield control, surface, clock
     finally:
+        frames.close()
         window.close()
         avatars.close()
 
@@ -190,24 +201,24 @@ def test_runtime_frame_lifecycle(controller: tuple[RuntimeController, Surface, C
     control.inbox.put(snapshot())
     control.inbox.put(frame())
     control.tick()
-    assert control.frames.get("a") is not None
-    control.inbox.put(snapshot(video=False))
+    assert control.frames.get("stream:a:43") is not None
+    control.inbox.put(snapshot(streaming=False))
     control.tick()
-    assert control.frames.get("a") is None
+    assert control.frames.get("stream:a:43") is None
     assert not control.apply(frame())
     control.inbox.put(snapshot())
     control.inbox.put(frame())
     control.tick()
     clock.now = 5.0
     control.tick()
-    assert control.frames.get("a") is None
+    assert control.frames.get("stream:a:43") is None
     assert surface.calls[-1] == "draw"
     control.inbox.put(frame())
     control.tick()
-    assert control.frames.get("a") is not None
+    assert control.frames.get("stream:a:43") is not None
     control.inbox.put(snapshot("other"))
     control.tick()
-    assert control.frames.get("a") is None
+    assert control.frames.get("stream:a:43") is None
 
 
 def test_runtime_animation_and_toasts(controller: tuple[RuntimeController, Surface, Clock]) -> None:
@@ -292,12 +303,27 @@ def native_runtime(monkeypatch: pytest.MonkeyPatch) -> tuple[FakeLoop, Mock, Moc
         on_message: Callable[[Message], None],
         _on_disconnect: Callable[[], None],
         _credentials: Path,
+        on_video_frame: Callable[[VideoFrameMessage], None] | None = None,
     ) -> Mock:
+        assert on_video_frame is not None
         on_message(snapshot())
         return server
 
     monkeypatch.setattr(runtime, "importlib", SimpleNamespace(import_module=import_module))
     monkeypatch.setattr(runtime, "GdkPixbufDecoder", Mock())
+
+    class FakeGpuVideo:
+        def __init__(self, _surface: object) -> None:
+            self.get = Mock(return_value=None)
+            self.apply = Mock(return_value=True)
+            self.clear = Mock()
+            self.prune = Mock(return_value=False)
+            self.connect_draw = Mock()
+            self.close = Mock()
+            self.present = Mock()
+            self.queue_draw = Mock()
+
+    monkeypatch.setattr(runtime, "GpuVideo", FakeGpuVideo)
     monkeypatch.setattr(runtime, "GtkWindowSurface", Mock(return_value=surface))
     monkeypatch.setattr(runtime, "OverlayRenderer", Mock())
     monkeypatch.setattr(runtime, "CommunicationServer", server_factory)
@@ -431,7 +457,6 @@ def test_demo_runtime_does_not_bind_or_use_persistent_cache(
         assert loop.sources[1]()
         surface.show.assert_not_called()
         clock.now = 4.0
-        # Skip native frame decoding in this simulated GTK test.
         assert loop.sources[1]()
         surface.show.assert_called_once()
         clock.now = 32.0
@@ -439,14 +464,6 @@ def test_demo_runtime_does_not_bind_or_use_persistent_cache(
         surface.hide.assert_called_once()
         assert loop.signals[signal.SIGTERM]()
 
-    # Mock the actual frame decoder rather than the controller or queue.
-    def fake_webcam_decoder(_loader: runtime.GdkPixbufDecoder) -> Callable[[FrameMessage], Pixbuf]:
-        def decode(_message: FrameMessage) -> Pixbuf:
-            return Image()
-
-        return decode
-
-    monkeypatch.setattr(runtime, "webcam_decoder", fake_webcam_decoder)
     loop.main_action = main_action
     assert (
         run_runtime(Configuration(), paths, BackendSelection(Backend.X11, "test"), demo=True) == 0
@@ -457,3 +474,85 @@ def test_demo_runtime_does_not_bind_or_use_persistent_cache(
     assert len(temporary) == 1
     assert not temporary[0].exists()
     assert not loop.sources
+
+
+def test_screen_share_lifecycle(controller: tuple[RuntimeController, Surface, Clock]) -> None:
+    control, _, clock = controller
+    state = snapshot(streaming=False)
+    state = replace(state, users=(replace(state.users[0], live=True),))
+    selection = StreamState("stream:a:43", "a")
+    active = replace(state, stream=selection)
+    control.apply(state)
+    assert not control.apply(frame(selection.id))
+    control.apply(active)
+    assert control.state.stream == selection
+    assert control.apply(frame(selection.id))
+    assert not control.apply(frame("a"))
+    assert control.frames.get(selection.id) is not None
+    control.apply(active)  # A heartbeat does not clear the current frame.
+    assert control.frames.get(selection.id) is not None
+    replacement = StreamState("stream:a:44", "a")
+    control.apply(replace(active, stream=replacement))
+    assert control.frames.get(selection.id) is None
+    assert not control.apply(frame(selection.id))
+    assert control.apply(frame(replacement.id))
+    control.apply(state)
+    assert control.frames.get(replacement.id) is None
+    assert control.frames.get("a") is None
+    assert not control.apply(frame(replacement.id))
+    control.apply(replace(state, stream=StreamState("stream:unknown", "unknown")))
+    assert control.state.stream is None
+    control.apply(replace(state, stream=StreamState("a", "a")))
+    assert control.state.stream is None
+    control.apply(active)
+    assert control.apply(frame(selection.id))
+    clock.now = 5.0
+    control.tick()
+    assert control.frames.get(selection.id) is None
+    assert control.apply(frame(selection.id))
+    control.apply(replace(snapshot(streaming=False), stream=selection))
+    assert control.state.stream is None
+    assert control.frames.get(selection.id) is None
+    control.apply(active)
+    assert control.apply(frame(selection.id))
+    control.apply(replace(state, channel=Channel("other", "Other", None, None)))
+    assert control.state.stream is None
+    assert control.frames.get(selection.id) is None
+    control.apply(active)
+    control.apply(None)
+    assert control.state.stream is None
+    control.apply(active)  # A fresh snapshot recovers the stream after reset.
+    assert control.apply(frame(selection.id))
+
+
+def test_runtime_check_constructs_and_closes_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    graphics, drawing, decoder, surface, video = (Mock() for _ in range(5))
+    monkeypatch.setattr(runtime, "initialise_graphics", graphics)
+    monkeypatch.setattr(runtime, "DrawingAPI", drawing)
+    monkeypatch.setattr(runtime, "GdkPixbufDecoder", decoder)
+    monkeypatch.setattr(runtime, "GtkWindowSurface", surface)
+    monkeypatch.setattr(runtime, "GpuVideo", video)
+    order = Mock()
+    order.attach_mock(video.return_value.close, "close_video")
+    order.attach_mock(surface.return_value.destroy, "destroy_surface")
+    selection = BackendSelection(Backend.X11, "test")
+    runtime.check_runtime(selection)
+    graphics.assert_called_once_with(selection)
+    drawing.load.assert_called_once()
+    decoder.assert_called_once()
+    surface.assert_called_once_with(selection, 0)
+    video.assert_called_once_with(surface.return_value)
+    assert order.mock_calls == [call.close_video(), call.destroy_surface()]
+    surface.return_value.show.assert_not_called()
+
+
+def test_runtime_check_cleans_window_when_gpu_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime, "initialise_graphics", Mock())
+    monkeypatch.setattr(runtime, "DrawingAPI", Mock())
+    monkeypatch.setattr(runtime, "GdkPixbufDecoder", Mock())
+    surface = Mock()
+    monkeypatch.setattr(runtime, "GtkWindowSurface", surface)
+    monkeypatch.setattr(runtime, "GpuVideo", Mock(side_effect=RuntimeError("Missing gtkglsink")))
+    with pytest.raises(RuntimeError, match="Missing gtkglsink"):
+        runtime.check_runtime(BackendSelection(Backend.X11, "test"))
+    surface.return_value.destroy.assert_called_once()

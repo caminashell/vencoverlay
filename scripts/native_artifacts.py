@@ -5,6 +5,7 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
+from xml.etree import ElementTree
 
 from scripts.artifacts import hashes, json_bytes, object_dict, read_json, require
 
@@ -19,6 +20,40 @@ INPUTS = {
     "scripts/artifacts.py",
     "scripts/release_licences.py",
 }
+
+
+def verify_graphics(report: Path) -> None:
+    tree = ElementTree.parse(report)
+    typelibs = {
+        Path(node.get("name", "")).name
+        for node in tree.iter("data_file")
+        if node.get("name", "").endswith(".typelib")
+    }
+    required = {
+        "Gtk-3.0.typelib",
+        "Gdk-3.0.typelib",
+        "PangoCairo-1.0.typelib",
+        "GdkPixbuf-2.0.typelib",
+        "Pango-1.0.typelib",
+        "Gst-1.0.typelib",
+        "GstVideo-1.0.typelib",
+    }
+    missing = required - typelibs
+    conflicts = {
+        name
+        for name in typelibs
+        if name.startswith(("Gtk-4.", "Gdk-4.", "GdkX11-4.", "GdkWayland-4.", "Gsk-"))
+    }
+    bundled_gst = {
+        name
+        for node in tree.iter()
+        if node.tag in {"included_dll", "data_file"} and node.get("ignored", "no") != "yes"
+        for name in (Path(node.get("dest_path") or node.get("name", "")).name,)
+        if name.startswith("libgst") and ".so" in name
+    }
+    require(not missing, f"Missing graphics typelibs: {sorted(missing)}")
+    require(not conflicts, f"Unexpected GTK4 typelibs: {sorted(conflicts)}")
+    require(not bundled_gst, f"GStreamer libraries must be system-provided: {sorted(bundled_gst)}")
 
 
 def check_elf(data: bytes) -> None:
@@ -144,7 +179,10 @@ def main() -> None:
     # Internal build.sh helper. Capture before compilation, compare before publishing.
     root = Path(__file__).resolve().parents[1]
     action, *args = sys.argv[1:]
-    if action == "snapshot" and len(args) == 1:
+    if action == "verify-graphics" and len(args) == 1:
+        verify_graphics(Path(args[0]))
+        print("GTK3 and GStreamer typelibs verified; GStreamer libraries remain system-provided.")
+    elif action == "snapshot" and len(args) == 1:
         Path(args[0]).write_bytes(json_bytes(source_hashes(root)))
     elif action == "record" and len(args) == 4:
         binary, snapshot, version, output = args

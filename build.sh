@@ -55,6 +55,9 @@ native_options=(
     --include-module=gi.repository.Pango
     --include-module=gi.repository.PangoCairo
     --include-module=gi.repository.cairo
+    --include-module=gi.repository.Gst
+    --include-module=gi.repository.GstVideo
+    --noinclude-dlls=libgst*.so*
 )
 # Retain CPython's accelerated stdlib implementations instead of Nuitka's
 # optional pure-Python fallbacks. JSON parsing is on the live message path.
@@ -105,7 +108,7 @@ versions = {
     "Gtk": "3.0", "Gdk": "3.0", "GdkX11": "3.0", "GdkWayland": "3.0",
     "GdkPixbuf": "2.0", "GLib": "2.0", "GObject": "2.0", "Gio": "2.0",
     "Atk": "1.0", "Pango": "1.0", "PangoCairo": "1.0", "cairo": "1.0",
-    "GtkLayerShell": "0.1",
+    "GtkLayerShell": "0.1", "Gst": "1.0", "GstBase": "1.0", "GstVideo": "1.0",
 }
 replacement = "namespace = '%s'\nRepository.require(namespace, " + repr(versions) + ".get(namespace))"
 copytree(source, local, ignore=ignore_patterns("__pycache__", "*.pyc"))
@@ -120,28 +123,8 @@ log 'Building VencOverlay Linux onefile executable'
     --output-dir="$stage" --output-filename=vencoverlay \
     --report="$stage/compilation-report.xml" \
     "${native_options[@]}" "${accelerator_options[@]}" "${options[@]}" src/vencoverlay
-log 'Verifying bundled GTK typelibs'
-"${runner[@]}" python - "$stage/compilation-report.xml" <<'PYTHON'
-from pathlib import Path
-import sys
-from xml.etree import ElementTree
-
-report = ElementTree.parse(sys.argv[1])
-typelibs = {
-    Path(node.get("name", "")).name
-    for node in report.iter("data_file")
-    if node.get("name", "").endswith(".typelib")
-}
-required = {"Gtk-3.0.typelib", "Gdk-3.0.typelib", "PangoCairo-1.0.typelib",
-            "GdkPixbuf-2.0.typelib", "Pango-1.0.typelib"}
-missing = required - typelibs
-conflicts = {name for name in typelibs if name.startswith(
-    ("Gtk-4.", "Gdk-4.", "GdkX11-4.", "GdkWayland-4.", "Gsk-")
-)}
-if missing or conflicts:
-    raise SystemExit(f"Invalid GTK3 bundle: missing={sorted(missing)}, conflicts={sorted(conflicts)}")
-print("GTK3 typelib bundle verified; no GTK4/GSK typelibs included.")
-PYTHON
+log 'Verifying native graphics bundle'
+"${runner[@]}" python -m scripts.native_artifacts verify-graphics "$stage/compilation-report.xml"
 log 'Verifying bundled standard-library accelerators'
 "${runner[@]}" python - "$stage/compilation-report.xml" <<'PYTHON'
 import sys

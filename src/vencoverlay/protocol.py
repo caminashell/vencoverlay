@@ -3,14 +3,16 @@
 import json
 import math
 import re
-from base64 import b64decode
 from dataclasses import dataclass
+from struct import Struct
 from typing import cast
 
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
-MAX_FRAME_WIDTH = 960
-MAX_FRAME_HEIGHT = 1920
-MAX_FRAME_BYTES = 2 * 1024 * 1024
+MAX_VIDEO_DIMENSION = 3840
+MAX_VIDEO_BYTES = 3840 * 2160 * 3 // 2  # I420-equivalent resolution limit
+MAX_VIDEO_ID_BYTES = 256
+VIDEO_HEADER = Struct("!BHHH")
+VIDEO_FORMATS = ("I420", "BGRX", "BGRA", "RGBX", "RGBA", "NV12", "I420A")
 
 
 class ProtocolError(ValueError):
@@ -35,7 +37,6 @@ class Participant:
     mute: bool
     deaf: bool
     server_muted: bool
-    video: bool
     live: bool
 
 
@@ -49,8 +50,16 @@ class Preferences:
     show_names: str
     avatar_size: str
     only_speaking: bool
-    show_webcams: bool
-    webcam_width: int
+    stream_position: str = "top-right"
+    stream_width: int = 320
+    stream_opacity: float = 1.0
+    stream_list_position: str = "below"
+
+
+@dataclass(frozen=True, slots=True)
+class StreamState:
+    id: str
+    owner: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +67,7 @@ class StateMessage:
     channel: Channel | None
     users: tuple[Participant, ...]
     preferences: Preferences
+    stream: StreamState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,14 +84,59 @@ class ToastMessage:
 
 
 @dataclass(frozen=True, slots=True)
-class FrameMessage:
+class VideoFrameMessage:
     id: str
     width: int
     height: int
-    jpeg: bytes
+    pixels: bytes
+    format: str = "I420"
 
 
-Message = StateMessage | SpeakingMessage | ToastMessage | FrameMessage
+def video_planes(width: int, height: int, format: str) -> list[tuple[int, int]]:
+    _integer(width, 1, MAX_VIDEO_DIMENSION)
+    _integer(height, 1, MAX_VIDEO_DIMENSION)
+    cw, ch = (width + 1) // 2, (height + 1) // 2
+    if width * height + 2 * cw * ch > MAX_VIDEO_BYTES:
+        raise ProtocolError("Video frame too large")
+    if format == "I420":
+        return [(width, height), (cw, ch), (cw, ch)]
+    if format == "I420A":
+        return [(width, height), (cw, ch), (cw, ch), (width, height)]
+    if format == "NV12":
+        return [(width, height), (2 * cw, ch)]
+    if format in ("BGRX", "BGRA", "RGBX", "RGBA"):
+        return [(4 * width, height)]
+    raise ProtocolError("Invalid video format")
+
+
+def video_frame_size(width: int, height: int, format: str = "I420") -> int:
+    return sum(stride * rows for stride, rows in video_planes(width, height, format))
+
+
+def video_record_size(raw: bytes | bytearray) -> int:
+    if len(raw) < VIDEO_HEADER.size:
+        raise ProtocolError("Incomplete video header")
+    marker, id_size, width, height = cast(tuple[int, int, int, int], VIDEO_HEADER.unpack_from(raw))
+    if marker >= len(VIDEO_FORMATS) or not 1 <= id_size <= MAX_VIDEO_ID_BYTES:
+        raise ProtocolError("Invalid video header")
+    return VIDEO_HEADER.size + id_size + video_frame_size(width, height, VIDEO_FORMATS[marker])
+
+
+def parse_video_frame(raw: bytes) -> VideoFrameMessage:
+    if len(raw) != video_record_size(raw):
+        raise ProtocolError("Invalid video record size")
+    marker, id_size, width, height = cast(tuple[int, int, int, int], VIDEO_HEADER.unpack_from(raw))
+    end = VIDEO_HEADER.size + id_size
+    try:
+        stream_id = raw[VIDEO_HEADER.size : end].decode("utf-8")
+    except UnicodeError as exc:
+        raise ProtocolError("Invalid video stream ID") from exc
+    if not stream_id.startswith("stream:") or len(stream_id) <= 7:
+        raise ProtocolError("Invalid video stream ID")
+    return VideoFrameMessage(stream_id, width, height, raw[end:], VIDEO_FORMATS[marker])
+
+
+Message = StateMessage | SpeakingMessage | ToastMessage
 
 
 def _object(value: object) -> dict[str, object]:
@@ -150,7 +205,6 @@ def _participant(value: object) -> Participant:
         _bool(data.get("mute")),
         _bool(data.get("deaf")),
         _bool(data.get("serverMuted")),
-        _bool(data.get("video")),
         _bool(data.get("live")),
     )
 
@@ -179,9 +233,25 @@ def _preferences(value: object) -> Preferences:
         _choice(data.get("showNames", "always"), ("always", "speaking", "never")),
         _choice(data.get("avatarSize", "large"), ("large", "small")),
         _bool(data.get("onlySpeaking", False)),
-        _bool(data.get("showWebcams", True)),
-        _integer(data.get("webcamWidth", 280), 160, 480),
+        _choice(
+            data.get("streamPosition", "top-right"),
+            ("top-left", "top-right", "bottom-left", "bottom-right", "middle-left", "middle-right"),
+        ),
+        _integer(data.get("streamWidth", 320), 240, 640),
+        _number(data.get("streamOpacity", 1), 0.3, 1),
+        _choice(data.get("streamListPosition", "below"), ("above", "below")),
     )
+
+
+def _stream(value: object) -> StreamState:
+    data = _object(value)
+    if set(data) != {"id", "owner"}:
+        raise ProtocolError("Invalid stream selection")
+    key = _string(data["id"])
+    owner = _string(data["owner"])
+    if not key.startswith("stream:") or len(key) <= 7 or not owner:
+        raise ProtocolError("Invalid stream selection")
+    return StreamState(key, owner)
 
 
 def parse_message(raw: bytes) -> Message:
@@ -202,7 +272,10 @@ def parse_message(raw: bytes) -> Message:
         if len({user.id for user in participants}) != len(participants):
             raise ProtocolError("Duplicate participant ID")
         return StateMessage(
-            _channel(data.get("channel")), participants, _preferences(data.get("config", {}))
+            _channel(data.get("channel")),
+            participants,
+            _preferences(data.get("config", {})),
+            _stream(data["stream"]) if "stream" in data else None,
         )
     if kind == "speaking":
         return SpeakingMessage(_string(data.get("id")), _bool(data.get("on")))
@@ -211,18 +284,5 @@ def parse_message(raw: bytes) -> Message:
             _choice(data.get("kind"), ("join", "leave")),
             _string(data.get("text")),
             _nullable(data.get("avatar")),
-        )
-    if kind == "frame":
-        try:
-            jpeg = b64decode(_string(data.get("data")), validate=True)
-        except ValueError as exc:
-            raise ProtocolError("Invalid frame encoding") from exc
-        if not jpeg or len(jpeg) > MAX_FRAME_BYTES:
-            raise ProtocolError("Invalid frame size")
-        return FrameMessage(
-            _string(data.get("id")),
-            _integer(data.get("w"), 1, MAX_FRAME_WIDTH),
-            _integer(data.get("h"), 1, MAX_FRAME_HEIGHT),
-            jpeg,
         )
     raise ProtocolError("Unsupported message type")

@@ -9,17 +9,23 @@ Other Fedora versions and desktop sessions have not yet been validated.
 - Python 3.11+, Git, Node.js 22+, compatible pnpm, curl, OpenSSL and Flatpak.
 - GTK3 runtime libraries; GTK Layer Shell for supported Wayland compositors,
   or XWayland for the fallback.
+- System GStreamer 1.20+ with `appsrc`, `glupload`, `glcolorconvert`,
+  `glshader`, `glsinkbin` and `gtkglsink`, and a working OpenGL driver.
+  Use the matching Fedora runtime packages.
 
 On Fedora, install missing dependencies with DNF, for example:
 
 ```sh
-sudo dnf install git nodejs pnpm curl openssl gtk3 gtk-layer-shell
+sudo dnf install git nodejs pnpm curl openssl gtk3 gtk-layer-shell \
+    gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good-gtk
 ```
 
 ## Install
 
 Extract the installation archive. It contains the native executable and plugin
 source; no Python development environment or manual Vencord build is needed.
+The installer checks the compiled graphics and GStreamer pipeline before installing
+or updating. This checks availability, not actual GPU frame presentation.
 If installing from a source checkout instead, build with `./build.sh` first
 (see the development guide in the repository or included project source).
 
@@ -47,14 +53,17 @@ installation. The read-only check can run while Discord is open.
 
 | Command | Purpose |
 |---|---|
-| `./install.sh --update` | Update Vencord source and rebuild with the installed plugin. |
+| `./install.sh --update` | Install the supplied VencOverlay executable and plugin, and update Vencord source. |
 | `./install.sh --repair` | Restore the existing local Vencord build after a Discord update. |
 | `./install.sh --check` | Inspect the installation without changing it. |
 | `./uninstall.sh` | Restore standard Vencord and remove managed files. |
 
-To update VencOverlay itself, extract the new release archive and run its
-`./install.sh`. From a source checkout, rebuild first.
-User settings are retained. This secure-transport revision generates local TLS
+To upgrade VencOverlay, extract the new release archive and run its
+`./install.sh --update`. From a source checkout, rebuild first. Use the current
+release package for manual Vencord updates; an older package can reinstall its
+older VencOverlay version. For dev3 and earlier packages, use `./install.sh`
+to upgrade VencOverlay.
+User settings are retained. VencOverlay generates local TLS
 credentials automatically. Launch Discord through the managed desktop entry;
 credentials are checked and renewed before launch. No system trust store changes
 are needed. Missing or invalid certificates are replaced automatically; unsafe
@@ -71,6 +80,8 @@ permissions are retained. Repair and update preserve your choice; removal
 revokes the permission only if VencOverlay granted it.
 
 Automatic updates can fail if upstream dependencies or plugin APIs change.
+They may also remove the VencOverlay favourite and repository header buttons,
+which are enabled by the VencOverlay build.
 Close Discord and run `./install.sh --update` to refresh dependencies and rebuild.
 
 If a build fails, the previous compiled distribution and plugin source are

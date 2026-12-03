@@ -13,7 +13,14 @@ import pytest
 from vencoverlay.config import Configuration
 from vencoverlay.image_decode import GdkPixbufDecoder, Pixbuf
 from vencoverlay.overlay_state import OverlayState
-from vencoverlay.protocol import Channel, Participant, StateMessage, ToastMessage
+from vencoverlay.protocol import (
+    Channel,
+    Participant,
+    SpeakingMessage,
+    StateMessage,
+    StreamState,
+    ToastMessage,
+)
 from vencoverlay.renderer import (
     CairoContext,
     DrawingAPI,
@@ -42,16 +49,16 @@ def sample_state(style: str = "discord", names: str = "always") -> OverlayState:
     state = OverlayState(clock=lambda: 1.0)
     preferences = replace(state.preferences, style=style, show_names=names)
     users = (
-        Participant("a", "Alice Example", "avatar", False, True, False, False, False, True, True),
-        Participant("b", "Bob Example", None, False, False, True, False, False, True, False),
-        Participant("c", "Carol Example", None, False, False, False, True, False, False, False),
+        Participant("a", "Alice Example", "avatar", False, True, False, False, False, True),
+        Participant("b", "Bob Example", None, False, False, True, False, False, False),
+        Participant("c", "Carol Example", None, False, False, False, True, False, False),
     )
     state.apply(StateMessage(Channel("voice", "Lounge", None, None), users, preferences))
     for person in state.people.values():
         person.alpha = 1.0
         person.glow = float(person.data.speaking)
-    state.apply(ToastMessage("join", "Someone joined", None))
-    state.apply(ToastMessage("leave", "Someone left", None))
+    state.apply(ToastMessage("join", "Someone Example joined", None))
+    state.apply(ToastMessage("leave", "Someone Example left", None))
     return state
 
 
@@ -69,9 +76,6 @@ class RecordingLayout:
         pass
 
     def set_width(self, _width: int) -> None:
-        pass
-
-    def set_alignment(self, _alignment: object) -> None:
         pass
 
     def get_pixel_size(self) -> tuple[int, int]:
@@ -100,7 +104,6 @@ def fake_drawing(text: RecordingText) -> DrawingAPI:
                 SCALE=1024,
                 Weight=Mock(),
                 EllipsizeMode=Mock(),
-                Alignment=Mock(),
                 FontDescription=Mock(),
             ),
             pangocairo=text,
@@ -136,7 +139,6 @@ def test_avatar_helpers() -> None:
 
 
 def test_frame_ratio() -> None:
-    assert frame_ratio(None) == 9 / 16
     assert frame_ratio(Image(320, 180)) == 9 / 16
     assert frame_ratio(Image(100, 200)) == 2
 
@@ -180,23 +182,17 @@ def test_styles_render_typed_state(style: str) -> None:
         native=native,
     )
     renderer.draw(cast(CairoContext, Mock(spec=CairoContext)), 1200, 1000)
-    assert requested == ["a", "b"]  # one lookup per webcam, shared by layout and paint
+    assert not requested
     assert {"Alice Example", "Bob Example", "Carol Example", "LIVE"} <= set(text.drawn)
-    assert {"Someone joined", "Someone left"} <= set(text.drawn)
-    assert "Open the call view in Discord to see this cam" in text.drawn
+    assert {"Someone Example", "Joined voice channel", "Left voice channel"} <= set(text.drawn)
+    assert "Someone Example joined" not in text.drawn
+    assert "Someone Example left" not in text.drawn
     assert ("Lounge" in text.drawn) == (style == "mac")
     assert renderer.needs_continuous_redraw == (style == "mac")
-    state.preferences = replace(state.preferences, show_webcams=False)
-    requested.clear()
-    text.drawn.clear()
-    renderer.draw(cast(CairoContext, Mock(spec=CairoContext)), 1200, 1000)
-    assert not requested
-    assert "Open the call view in Discord to see this cam" not in text.drawn
 
 
 def test_mac_participant_name_weight_and_opacity_during_speech() -> None:
     state = sample_state("mac")
-    state.preferences = replace(state.preferences, show_webcams=False)
     native = fake_drawing(RecordingText())
     renderer = OverlayRenderer(
         Configuration(), state, lambda _: None, lambda _: None, native=native
@@ -236,7 +232,6 @@ def test_mac_participant_name_weight_and_opacity_during_speech() -> None:
 @pytest.mark.parametrize("names", ["always", "speaking", "never"])
 def test_discord_name_preferences(names: str) -> None:
     state = sample_state(names=names)
-    state.preferences = replace(state.preferences, show_webcams=False)
     text = RecordingText()
     renderer = OverlayRenderer(
         Configuration(), state, lambda _: None, lambda _: None, native=fake_drawing(text)
@@ -247,7 +242,7 @@ def test_discord_name_preferences(names: str) -> None:
     assert ("Carol Example" in text.drawn) == (names == "always")
 
 
-def test_participant_selection_respects_animation_and_camera_preferences() -> None:
+def test_participant_selection_respects_animation() -> None:
     state = sample_state("mac")
     state.people["a"].alpha = 0.0
     state.apply(
@@ -260,11 +255,8 @@ def test_participant_selection_respects_animation_and_camera_preferences() -> No
     renderer = OverlayRenderer(
         Configuration(), state, lambda _: None, lambda _: None, native=fake_drawing(RecordingText())
     )
-    people, cameras = renderer.participants()
+    people = renderer.participants()
     assert [p.data.id for p in people] == ["c", "b"]
-    assert [p.data.id for p in cameras] == ["b", "a"]
-    state.preferences = replace(state.preferences, show_webcams=False)
-    assert renderer.participants()[1] == []
     state.toggle()
     assert not renderer.needs_continuous_redraw
 
@@ -293,7 +285,7 @@ def test_native_offscreen_rendering(style: str) -> None:
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhV"
         "AAAAAElFTkSuQmCC"
     )
-    image = GdkPixbufDecoder().decode(png, jpeg=False, max_dimension=128)
+    image = GdkPixbufDecoder().decode(png, max_dimension=128)
     renderer = OverlayRenderer(
         Configuration(),
         state,
@@ -309,3 +301,336 @@ def test_native_offscreen_rendering(style: str) -> None:
     renderer.draw(context, 1200, 1000)
     surface.flush()
     assert not any(surface.get_data())
+
+
+def test_screen_share_draws_only_selected_stream() -> None:
+    state = sample_state()
+    state.stream = StreamState("stream:a:43", "a")
+    requested: list[str] = []
+
+    def frame(uid: str) -> Pixbuf | None:
+        requested.append(uid)
+        return Image(640, 360) if uid == "stream:a:43" else None
+
+    text = RecordingText()
+    renderer = OverlayRenderer(
+        Configuration(), state, lambda _: None, frame, native=fake_drawing(text)
+    )
+    renderer.draw(cast(CairoContext, Mock(spec=CairoContext)), 1200, 1000)
+    assert requested == ["stream:a:43"]
+    assert "Alice Example" in text.drawn
+    assert "Alice Example · LIVE" not in text.drawn
+    state.stream = None
+    requested.clear()
+    renderer.draw(cast(CairoContext, Mock(spec=CairoContext)), 1200, 1000)
+    assert not requested
+
+
+@pytest.mark.parametrize(
+    ("position", "tile_width", "expected"),
+    [
+        ("top-left", 240, (24, 24, 240, 135)),
+        ("top-right", 320, (856, 24, 320, 180)),
+        ("middle-left", 480, (24, 365, 480, 270)),
+        ("middle-right", 640, (536, 320, 640, 360)),
+        ("bottom-left", 640, (24, 616, 640, 360)),
+        ("bottom-right", 640, (536, 616, 640, 360)),
+    ],
+)
+def test_screen_share_position_and_width(
+    position: str, tile_width: int, expected: tuple[int, int, int, int]
+) -> None:
+    state = sample_state()
+    state.stream = StreamState("stream:a:43", "a")
+    state.preferences = replace(
+        state.preferences,
+        position="top-left",
+        stream_position=position,
+        stream_width=tile_width,
+        scale=1.0,
+    )
+    renderer = OverlayRenderer(
+        Configuration(margin=24),
+        state,
+        lambda _: None,
+        lambda _: Image(640, 360),
+        native=fake_drawing(RecordingText()),
+    )
+    with patch.object(renderer, "draw_stream_shadow") as draw_stream_shadow:
+        renderer.draw_stream(cast(CairoContext, Mock(spec=CairoContext)), 1200, 1000)
+        draw_stream_shadow.assert_called_once()
+        assert draw_stream_shadow.call_args.args[1:5] == expected
+
+
+POSITIONS = ("top-left", "top-right", "middle-left", "middle-right", "bottom-left", "bottom-right")
+
+
+@pytest.mark.parametrize("style", ["discord", "mac"])
+@pytest.mark.parametrize("voice_position", POSITIONS)
+@pytest.mark.parametrize("stream_position", POSITIONS)
+@pytest.mark.parametrize("list_position", ["above", "below"])
+def test_stream_and_voice_layout(
+    style: str, voice_position: str, stream_position: str, list_position: str
+) -> None:
+    state = sample_state(style)
+    state.toasts.clear()
+    state.preferences = replace(
+        state.preferences,
+        position=voice_position,
+        stream_position=stream_position,
+        stream_list_position=list_position,
+    )
+    renderer = OverlayRenderer(
+        Configuration(margin=24),
+        state,
+        lambda _: None,
+        lambda _: Image(640, 360),
+        native=fake_drawing(RecordingText()),
+    )
+    context = cast(CairoContext, Mock(spec=CairoContext))
+    with (
+        patch.object(renderer, "draw_avatar") as avatar,
+        patch.object(renderer, "draw_stream_shadow") as cam,
+    ):
+        renderer.draw(context, 1200, 1000)
+        baseline = avatar.call_args_list.copy()
+        avatar.reset_mock()
+        state.stream = StreamState("stream:a:43", "a")
+        renderer.draw(context, 1200, 1000)
+        x, y, w, h = cam.call_args.args[1:5]
+        assert renderer.video_geometry(1200, 1000) == tuple(round(v) for v in (x, y, w, h))
+        assert (w, h) == (320, 180)
+        if voice_position != stream_position:
+            assert avatar.call_args_list == baseline
+            assert (x, y) == block_origin(stream_position, 1200, 1000, w, h, 24)
+        else:
+            for call in avatar.call_args_list:
+                cy, radius = call.args[3:5]
+                if list_position == "above":
+                    assert cy + radius < y
+                else:
+                    assert cy - radius > y + h
+            assert x == block_origin(stream_position, 1200, 1000, w, h, 24)[0]
+        state.stream = None
+        avatar.reset_mock()
+        renderer.draw(context, 1200, 1000)
+        assert avatar.call_args_list == baseline
+
+
+@pytest.mark.parametrize("style", ["discord", "mac"])
+def test_stream_opacity_does_not_change_label(style: str) -> None:
+    state = sample_state(style)
+    state.preferences = replace(state.preferences, stream_opacity=0.4)
+    renderer = OverlayRenderer(
+        Configuration(),
+        state,
+        lambda _: None,
+        lambda _: None,
+        native=fake_drawing(RecordingText()),
+    )
+    context = Mock(spec=CairoContext)
+    person = state.people["a"]
+    renderer.draw_stream_decoration(
+        context, person, 24, 24, 320, 180, 1, label="Alice", label_alpha=1.0
+    )
+    context.paint_with_alpha.assert_not_called()
+    context.set_source_rgba.assert_any_call(0, 0, 0, 0.4)
+    radius = 7 if style == "discord" else 15
+    assert [call.args[2] for call in context.arc.call_args_list[-4:]] == [radius] * 4
+
+
+@pytest.mark.parametrize("style", ["discord", "mac"])
+def test_shared_anchor_clips_oversized_voice_block(style: str) -> None:
+    state = sample_state(style)
+    state.toasts.clear()
+    state.stream = StreamState("stream:a:43", "a")
+    state.preferences = replace(
+        state.preferences,
+        position="bottom-left",
+        stream_position="bottom-left",
+        stream_list_position="above",
+        stream_width=320,
+    )
+    renderer = OverlayRenderer(
+        Configuration(margin=24),
+        state,
+        lambda _: None,
+        lambda _: Image(640, 360),
+        native=fake_drawing(RecordingText()),
+    )
+    context = Mock(spec=CairoContext)
+    with patch.object(renderer, "draw_stream_shadow") as cam:
+        renderer.draw(context, 1200, 300)
+        assert cam.call_args.args[1:5] == (24, 96, 320, 180)
+        context.rectangle.assert_any_call(0, 24, 1200, 60)
+        assert context.clip.called
+
+
+@pytest.mark.parametrize("style", ["discord", "mac"])
+@pytest.mark.parametrize("position", POSITIONS)
+@pytest.mark.parametrize("list_position", ["above", "below"])
+def test_shared_anchor_follows_speaker_animation(
+    style: str, position: str, list_position: str
+) -> None:
+    now = 0.0
+    state = OverlayState(clock=lambda: now)
+    preferences = replace(
+        state.preferences,
+        style=style,
+        position=position,
+        stream_position=position,
+        stream_list_position=list_position,
+        only_speaking=True,
+    )
+    users = (
+        Participant("a", "Alice", None, False, False, False, False, False, True),
+        Participant("b", "Bob", None, False, False, False, False, False, False),
+    )
+    stream = StreamState("stream:a:43", "a")
+    state.apply(StateMessage(Channel("voice", "Lounge", None, None), users, preferences, stream))
+    renderer = OverlayRenderer(
+        Configuration(margin=24),
+        state,
+        lambda _: None,
+        lambda uid: Image(640, 360) if uid == stream.id else None,
+        clock=lambda: now,
+        native=fake_drawing(RecordingText()),
+    )
+    context = Mock(spec=CairoContext)
+
+    def check_layout() -> float:
+        alphas = [p.alpha for p in state.people.values() if p.alpha > 0.01]
+        list_h = sum(alphas) * (48 if style == "mac" else 40)
+        if style == "mac":
+            list_h += 40 * max(alphas, default=0.0)
+        gap = min(12, list_h)
+        total = 180 + gap + list_h
+        _, start = block_origin(position, 1200, 1000, 320, total, 24)
+        expected_y = start + (list_h + gap if list_position == "above" else 0)
+        context.reset_mock()
+        with patch.object(renderer, "draw_stream_shadow") as cam:
+            renderer.draw(context, 1200, 1000)
+            cam.assert_called_once()
+            assert cam.call_args.args[2] == pytest.approx(expected_y)
+        expected_scales = [alpha for alpha in alphas if alpha < 1.0]
+        if style == "mac" and alphas and max(alphas) < 1.0:
+            expected_scales.insert(0, max(alphas))
+        assert [call.args for call in context.scale.call_args_list] == [
+            (alpha, alpha) for alpha in expected_scales
+        ]
+        context.rectangle.assert_not_called()
+        assert context.save.call_count == context.restore.call_count
+        return expected_y
+
+    empty_y = check_layout()
+    state.apply(SpeakingMessage("a", True))
+    now = 0.05
+    assert state.tick()
+    assert state.people["a"].alpha == pytest.approx(0.4)
+    first_y = check_layout()
+    state.apply(SpeakingMessage("b", True))
+    now = 0.1
+    assert state.tick()
+    second_y = check_layout()
+    if (
+        position.startswith("middle")
+        or (position.startswith("top") and list_position == "above")
+        or (position.startswith("bottom") and list_position == "below")
+    ):
+        assert first_y != empty_y
+        assert second_y != first_y
+    else:
+        assert first_y == second_y == empty_y
+
+    state.apply(SpeakingMessage("a", False))
+    state.apply(SpeakingMessage("b", False))
+    now = 0.15
+    assert state.tick()
+    assert state.people["a"].alpha > 0.64
+    check_layout()
+    now = 2.0
+    assert state.tick()
+    fading_y = check_layout()
+    for _ in range(30):
+        now += 0.05
+        state.tick()
+        check_layout()
+    assert all(p.alpha == 0 for p in state.people.values())
+    assert check_layout() == empty_y
+    if second_y != empty_y:
+        assert fading_y != second_y
+
+    state.apply(SpeakingMessage("a", True))
+    now += 0.05
+    state.tick()
+    check_layout()
+    state.apply(StateMessage(state.channel, users, preferences))
+    with patch.object(renderer, "draw_stream_shadow") as cam:
+        renderer.draw(context, 1200, 1000)
+        cam.assert_not_called()
+
+
+@pytest.mark.parametrize("style", ["discord", "mac"])
+def test_stream_label_fades_and_restarts(style: str) -> None:
+    now = 10.0
+    state = sample_state(style)
+    state.stream = StreamState("stream:a:43", "a")
+    renderer = OverlayRenderer(
+        Configuration(),
+        state,
+        lambda _: None,
+        lambda _: Image(640, 360),
+        clock=lambda: now,
+        native=fake_drawing(RecordingText()),
+    )
+    context = Mock(spec=CairoContext)
+    with patch.object(renderer, "draw_stream_decoration") as cam:
+        for elapsed, alpha in [(0, 1.0), (7.5, 0.5), (15, 0.0), (30, 0.0)]:
+            now = 10.0 + elapsed
+            renderer.update_video_label()
+            renderer.draw_video_decoration(context, 320, 180)
+            assert cam.call_args.kwargs["label_alpha"] == alpha
+        state.stream = None
+        renderer.update_video_label()
+        renderer.draw_video_decoration(context, 320, 180)
+        state.stream = StreamState("stream:a:43", "a")
+        renderer.update_video_label()
+        renderer.draw_video_decoration(context, 320, 180)
+        assert cam.call_args.kwargs["label_alpha"] == 1.0
+        state.stream = StreamState("stream:a:44", "a")
+        now += 30
+        renderer.update_video_label()
+        renderer.draw_video_decoration(context, 320, 180)
+        assert cam.call_args.kwargs["label_alpha"] == 1.0
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.5, 1.0])
+def test_stream_label_fade_does_not_fade_video(alpha: float) -> None:
+    state = sample_state()
+    renderer = OverlayRenderer(
+        Configuration(),
+        state,
+        lambda _: None,
+        lambda _: None,
+        native=fake_drawing(RecordingText()),
+    )
+    context = Mock(spec=CairoContext)
+    renderer.draw_stream_decoration(
+        context,
+        state.people["a"],
+        24,
+        24,
+        320,
+        180,
+        1,
+        label="Alice",
+        label_alpha=alpha,
+    )
+    context.paint_with_alpha.assert_not_called()
+    if alpha:
+        context.set_source_rgba.assert_any_call(0, 0, 0, 0.4 * alpha)
+        context.set_source_rgba.assert_any_call(1, 1, 1, alpha)
+    else:
+        assert not any(
+            call.args == (1, 1, 1, 0.0) for call in context.set_source_rgba.call_args_list
+        )

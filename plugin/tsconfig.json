@@ -1,0 +1,11 @@
+{
+    "extends": "../build/vencord-dev/source/tsconfig.json",
+    "compilerOptions": {
+        "baseUrl": "../build/vencord-dev/source",
+        "noEmit": true
+    },
+    "include": [
+        "vencoverlay/**/*.ts",
+        "vencoverlay/**/*.tsx"
+    ]
+}

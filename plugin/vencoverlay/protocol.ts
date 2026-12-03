@@ -6,22 +6,23 @@
 
 // Keep these limits aligned with src/vencoverlay/protocol.py.
 export const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
-export const MAX_FRAME_BYTES = 2 * 1024 * 1024;
-export const MAX_FRAME_WIDTH = 960;
-export const MAX_FRAME_HEIGHT = 1920;
+export const MAX_VIDEO_DIMENSION = 3840;
+export const MAX_VIDEO_BYTES = 3840 * 2160 * 3 / 2; // I420-equivalent resolution limit
+export const MAX_VIDEO_ID_BYTES = 256;
 export const DEFAULT_PORT = 6889;
 
 const POSITIONS = ["top-left", "top-right", "bottom-left", "bottom-right", "middle-left", "middle-right"] as const;
+const STREAM_LIST_POSITIONS = ["above", "below"] as const;
 const STYLES = ["discord", "mac"] as const;
 const NAME_MODES = ["always", "speaking", "never"] as const;
 const AVATAR_SIZES = ["large", "small"] as const;
 const TOAST_KINDS = ["join", "leave"] as const;
 export const FRAME_RATES = [5, 10, 15, 20, 24, 30] as const;
-export const DEFAULT_FRAME_RATE = 15;
 export const PREFERENCE_LIMITS = {
     scale: [0.6, 1.8],
     opacity: [0.3, 1],
-    webcamWidth: [160, 480],
+    streamWidth: [240, 640],
+    streamOpacity: [0.3, 1],
 } as const;
 
 export interface Preferences {
@@ -33,8 +34,10 @@ export interface Preferences {
     showNames: typeof NAME_MODES[number];
     avatarSize: typeof AVATAR_SIZES[number];
     onlySpeaking: boolean;
-    showWebcams: boolean;
-    webcamWidth: number;
+    streamPosition: typeof POSITIONS[number];
+    streamWidth: number;
+    streamOpacity: number;
+    streamListPosition: typeof STREAM_LIST_POSITIONS[number];
 }
 
 // Shared by the settings UI and the wire-format normaliser.
@@ -47,8 +50,10 @@ export const DEFAULT_PREFERENCES = {
     showNames: "always",
     avatarSize: "large",
     onlySpeaking: false,
-    showWebcams: true,
-    webcamWidth: 280,
+    streamPosition: "top-right",
+    streamWidth: 320,
+    streamOpacity: 1,
+    streamListPosition: "below",
 } as const satisfies Preferences;
 
 export interface Channel {
@@ -67,8 +72,12 @@ export interface Participant {
     mute: boolean;
     deaf: boolean;
     serverMuted: boolean;
-    video: boolean;
     live: boolean;
+}
+
+export interface StreamState {
+    id: string;
+    owner: string;
 }
 
 export interface StateMessage {
@@ -76,6 +85,7 @@ export interface StateMessage {
     channel: Channel | null;
     users: Participant[];
     config: Preferences;
+    stream?: StreamState;
 }
 
 export interface SpeakingMessage {
@@ -91,16 +101,7 @@ export interface ToastMessage {
     avatar: string | null;
 }
 
-export interface FrameMessage {
-    t: "frame";
-    id: string;
-    w: number;
-    h: number;
-    data: string;
-}
-
 export type ControlMessage = StateMessage | SpeakingMessage | ToastMessage;
-export type Message = ControlMessage | FrameMessage;
 
 type Fields = Record<string, unknown>;
 
@@ -148,8 +149,10 @@ export function normalisePort(value: unknown): number {
     return isPort(port) ? port : DEFAULT_PORT;
 }
 
+export const DEFAULT_STREAM_FRAME_RATE = 30;
+
 export function normaliseFrameRate(value: unknown): number {
-    return isChoice(value, FRAME_RATES) ? value : DEFAULT_FRAME_RATE;
+    return isChoice(value, FRAME_RATES) ? value : DEFAULT_STREAM_FRAME_RATE;
 }
 
 export function normalisePreferences(value: unknown): Preferences {
@@ -163,14 +166,16 @@ export function normalisePreferences(value: unknown): Preferences {
         showNames: isChoice(s.showNames, NAME_MODES) ? s.showNames : DEFAULT_PREFERENCES.showNames,
         avatarSize: isChoice(s.avatarSize, AVATAR_SIZES) ? s.avatarSize : DEFAULT_PREFERENCES.avatarSize,
         onlySpeaking: normaliseBoolean(s.onlySpeaking, DEFAULT_PREFERENCES.onlySpeaking),
-        showWebcams: normaliseBoolean(s.showWebcams, DEFAULT_PREFERENCES.showWebcams),
-        webcamWidth: isInteger(s.webcamWidth, ...PREFERENCE_LIMITS.webcamWidth) ? s.webcamWidth : DEFAULT_PREFERENCES.webcamWidth,
+        streamPosition: isChoice(s.streamPosition, POSITIONS) ? s.streamPosition : DEFAULT_PREFERENCES.streamPosition,
+        streamWidth: isInteger(s.streamWidth, ...PREFERENCE_LIMITS.streamWidth) ? s.streamWidth : DEFAULT_PREFERENCES.streamWidth,
+        streamOpacity: isNumber(s.streamOpacity, ...PREFERENCE_LIMITS.streamOpacity) ? s.streamOpacity : DEFAULT_PREFERENCES.streamOpacity,
+        streamListPosition: isChoice(s.streamListPosition, STREAM_LIST_POSITIONS) ? s.streamListPosition : DEFAULT_PREFERENCES.streamListPosition,
     };
 }
 
 function isPreferences(value: unknown): value is Preferences {
     return isRecord(value)
-        && hasFields(value, ["position", "scale", "opacity", "accent", "style", "showNames", "avatarSize", "onlySpeaking", "showWebcams", "webcamWidth"])
+        && hasFields(value, ["position", "scale", "opacity", "accent", "style", "showNames", "avatarSize", "onlySpeaking", "streamPosition", "streamWidth", "streamOpacity", "streamListPosition"])
         && isChoice(value.position, POSITIONS)
         && isNumber(value.scale, ...PREFERENCE_LIMITS.scale)
         && isNumber(value.opacity, ...PREFERENCE_LIMITS.opacity)
@@ -179,8 +184,10 @@ function isPreferences(value: unknown): value is Preferences {
         && isChoice(value.showNames, NAME_MODES)
         && isChoice(value.avatarSize, AVATAR_SIZES)
         && typeof value.onlySpeaking === "boolean"
-        && typeof value.showWebcams === "boolean"
-        && isInteger(value.webcamWidth, ...PREFERENCE_LIMITS.webcamWidth);
+        && isChoice(value.streamPosition, POSITIONS)
+        && isInteger(value.streamWidth, ...PREFERENCE_LIMITS.streamWidth)
+        && isNumber(value.streamOpacity, ...PREFERENCE_LIMITS.streamOpacity)
+        && isChoice(value.streamListPosition, STREAM_LIST_POSITIONS);
 }
 
 function isChannel(value: unknown): value is Channel {
@@ -194,11 +201,11 @@ function isChannel(value: unknown): value is Channel {
 
 function isParticipant(value: unknown): value is Participant {
     return isRecord(value)
-        && hasFields(value, ["id", "name", "avatar", "me", "speaking", "mute", "deaf", "serverMuted", "video", "live"])
+        && hasFields(value, ["id", "name", "avatar", "me", "speaking", "mute", "deaf", "serverMuted", "live"])
         && typeof value.id === "string"
         && typeof value.name === "string"
         && isNullableString(value.avatar)
-        && [value.me, value.speaking, value.mute, value.deaf, value.serverMuted, value.video, value.live].every(flag => typeof flag === "boolean");
+        && [value.me, value.speaking, value.mute, value.deaf, value.serverMuted, value.live].every(flag => typeof flag === "boolean");
 }
 
 function isParticipants(value: unknown): value is Participant[] {
@@ -211,14 +218,23 @@ function isParticipants(value: unknown): value is Participant[] {
     return true;
 }
 
+function isStreamState(value: unknown): value is StreamState {
+    return isRecord(value) && hasFields(value, ["id", "owner"])
+        && typeof value.id === "string" && value.id.startsWith("stream:") && value.id.length > 7
+        && typeof value.owner === "string" && value.owner.length > 0;
+}
+
 export function isControlMessage(value: unknown): value is ControlMessage {
     if (!isRecord(value)) return false;
     switch (value.t) {
         case "state":
-            return hasFields(value, ["t", "channel", "users", "config"])
+            return hasFields(value, Object.hasOwn(value, "stream")
+                ? ["t", "channel", "users", "config", "stream"]
+                : ["t", "channel", "users", "config"])
                 && (value.channel === null || isChannel(value.channel))
                 && isParticipants(value.users)
-                && isPreferences(value.config);
+                && isPreferences(value.config)
+                && (!Object.hasOwn(value, "stream") || isStreamState(value.stream));
         case "speaking":
             return hasFields(value, ["t", "id", "on"])
                 && typeof value.id === "string" && typeof value.on === "boolean";
@@ -231,7 +247,7 @@ export function isControlMessage(value: unknown): value is ControlMessage {
     }
 }
 
-function serialise(message: Message): string | null {
+function serialise(message: ControlMessage): string | null {
     const line = JSON.stringify(message);
     // The Python limit excludes the newline separator and counts UTF-8 bytes.
     if (line.length > MAX_MESSAGE_BYTES || new TextEncoder().encode(line).length > MAX_MESSAGE_BYTES) return null;
@@ -242,22 +258,40 @@ export function serialiseControl(value: unknown): string | null {
     return isControlMessage(value) ? serialise(value) : null;
 }
 
-export function isFramePayload(id: unknown, jpeg: unknown, w: unknown, h: unknown): boolean {
-    return typeof id === "string" && jpeg instanceof Uint8Array && jpeg.byteLength > 0 && jpeg.byteLength <= MAX_FRAME_BYTES
-        && isInteger(w, 1, MAX_FRAME_WIDTH) && isInteger(h, 1, MAX_FRAME_HEIGHT);
+export const VIDEO_FORMATS = ["I420", "BGRX", "BGRA", "RGBX", "RGBA", "NV12", "I420A"] as const;
+export type RawVideoFormat = typeof VIDEO_FORMATS[number];
+
+export function videoLayout(format: unknown, w: number, h: number) {
+    if (!isInteger(w, 1, MAX_VIDEO_DIMENSION) || !isInteger(h, 1, MAX_VIDEO_DIMENSION)) return null;
+    const cw = Math.ceil(w / 2), ch = Math.ceil(h / 2);
+    if (w * h + 2 * cw * ch > MAX_VIDEO_BYTES) return null;
+    if (!isChoice(format, VIDEO_FORMATS)) return null;
+    const marker = VIDEO_FORMATS.indexOf(format);
+    const planes = format === "I420" ? [[w, h], [cw, ch], [cw, ch]]
+        : format === "I420A" ? [[w, h], [cw, ch], [cw, ch], [w, h]]
+            : format === "NV12" ? [[w, h], [2 * cw, ch]] : [[4 * w, h]];
+    let size = 0;
+    const layout = planes.map(([stride, rows]) => {
+        const offset = size;
+        size += stride * rows;
+        return { offset, stride };
+    });
+    return { format, marker, size, layout };
 }
 
-export function serialiseFrame(id: string, jpeg: Uint8Array, w: number, h: number, encode: (bytes: Uint8Array) => string): string | null {
-    if (!isFramePayload(id, jpeg, w, h)) return null;
-    return serialise({ t: "frame", id, w, h, data: encode(jpeg) });
-}
-
-export function captureDimensions(width: number, height: number, tileWidth: number): { w: number; h: number; } | null {
-    if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) return null;
-    const tile = isInteger(tileWidth, ...PREFERENCE_LIMITS.webcamWidth) ? tileWidth : DEFAULT_PREFERENCES.webcamWidth;
-    const scale = Math.min(1, tile * 2 / width, MAX_FRAME_WIDTH / width, MAX_FRAME_HEIGHT / height);
-    return {
-        w: Math.max(1, Math.min(MAX_FRAME_WIDTH, Math.round(width * scale))),
-        h: Math.max(1, Math.min(MAX_FRAME_HEIGHT, Math.round(height * scale))),
-    };
+export function serialiseVideoHeader(id: unknown, pixels: unknown, w: unknown, h: unknown, format: unknown = "I420"): Uint8Array | null {
+    if (typeof id !== "string" || !id.startsWith("stream:") || id.length <= 7 || id.length > MAX_VIDEO_ID_BYTES
+        || !(pixels instanceof Uint8Array) || !isInteger(w, 1, MAX_VIDEO_DIMENSION) || !isInteger(h, 1, MAX_VIDEO_DIMENSION)) return null;
+    const frame = videoLayout(format, w, h);
+    if (!frame || pixels.byteLength !== frame.size) return null;
+    const key = new TextEncoder().encode(id);
+    if (key.length > MAX_VIDEO_ID_BYTES) return null;
+    const header = new Uint8Array(7 + key.length);
+    const view = new DataView(header.buffer);
+    view.setUint8(0, frame.marker);
+    view.setUint16(1, key.length);
+    view.setUint16(3, w);
+    view.setUint16(5, h);
+    header.set(key, 7);
+    return header;
 }

@@ -1,10 +1,8 @@
 # VencOverlay
 
 A transparent, click-through Discord voice overlay showing participants, speaking
-activity, notifications and optional webcam thumbnails. Based on
-[Akii-G's Vesktop Overlay](https://github.com/Akii-G/vesktop-overlay).
-
-![Illustrative VencOverlay preview](preview.png)
+activity, notifications and watched screen-share thumbnails in development builds.
+Based on [Akii-G's Vesktop Overlay](https://github.com/Akii-G/vesktop-overlay).
 
 ## Project purpose and disclaimer
 
@@ -27,6 +25,12 @@ Discord Flatpak. Extract a source-based installation archive from
 executable using the [development guide](docs/development.md). The original
 `v0.1.0.dev1` release uses a different installation procedure.
 
+On Fedora, install the host GPU playback dependencies if missing:
+
+```sh
+sudo dnf install gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good-gtk
+```
+
 Close Discord completely and run:
 
 ```sh
@@ -43,9 +47,14 @@ Launch Discord normally, enable VencOverlay in Vencord's Plugins settings and
 join a voice channel. The overlay starts with Discord and hides outside calls.
 
 Plugin settings control appearance, position, opacity, participant visibility
-and notifications. Optional webcam tiles require visible camera video in the
-call view; live webcam capture remains unverified. Screen shares are not
-captured, but streaming status is shown.
+and notifications. In development builds, the
+experimental **Show one watched remote screen share** setting displays one
+already-watched remote stream (off by default). Choose its position, width,
+opacity and frame rate (5–30 FPS). Sources up to 4K UHD are supported; frames
+are resized to the selected thumbnail width (up to 640 pixels) before local
+transmission, without upscaling. The thumbnail remains independent of speaking-only
+visibility. Webcam overlays have been removed in development builds. These changes
+are not part of the published dev3 release.
 
 VencOverlay runs separately from Discord and receives call state over a local
 connection (127.0.0.1:6889 by default). Communication between the Vencord

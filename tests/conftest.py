@@ -47,3 +47,25 @@ def tls_client(tls_root: Path) -> ssl.SSLContext:
     context.load_verify_locations(cafile=str(directory / "ca.pem"))
     context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
     return context
+
+
+@pytest.fixture
+def plugin_modal_source() -> str:
+    return """
+    {!pluginMeta.userPlugin && (
+        <div className="vc-settings-modal-links">
+            <FavoriteButton
+                isFavorite={pluginSettings.isFavorite ?? false}
+                onClick={() => pluginSettings.isFavorite = !pluginSettings.isFavorite}
+            />
+            <WebsiteButton
+                text="View more info"
+                href={`https://vencord.dev/plugins/${plugin.name}`}
+            />
+            <GithubButton
+                text="View source code"
+            href={`https://github.com/${gitRemote}/tree/main/src/plugins/${pluginMeta.folderName}`}
+            />
+        </div>
+    )}
+"""

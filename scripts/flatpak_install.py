@@ -18,7 +18,8 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from scripts import credentials, native_artifacts
-from scripts.artifacts import object_dict, require, string
+from scripts.artifacts import object_dict, require, stamp_plugin_version, string
+from scripts.plugin_modal import plugin_modal
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = "com.discordapp.Discord"
@@ -392,17 +393,14 @@ def check_build(source: Path, *, automatic: bool) -> None:
     )
 
 
-def build(paths: Paths, plugin: Path | None) -> None:
+def build(paths: Paths, plugin: Path) -> None:
     source = paths.source
     automatic = update_policy(paths) != "manual"
     flags = () if automatic else ("--disable-updater",)
     if not source.exists():
-        require(plugin is not None, "Install VencOverlay first")
         run("git", "clone", "--branch", "main", UPSTREAM, str(source))
     check_checkout(source)
     target = source / "src/userplugins/vencoverlay"
-    if plugin is None:
-        require((target / "index.ts").is_file(), "Installed plugin source missing; run install.sh")
     run("git", "pull", "--ff-only", "origin", "main", cwd=source)
     check_checkout(source)
     require(
@@ -420,14 +418,15 @@ def build(paths: Paths, plugin: Path | None) -> None:
         if target.exists():
             shutil.copytree(target, plugin_backup)
         try:
-            if plugin is not None:
-                require((plugin / "index.ts").is_file(), "VencOverlay plugin source missing")
-                if target.exists():
-                    shutil.rmtree(target)
-                shutil.copytree(plugin, target)
+            require((plugin / "index.ts").is_file(), "VencOverlay plugin source missing")
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(plugin, target)
+            stamp_plugin_version(ROOT / "pyproject.toml", target)
             run("pnpm", "install", "--frozen-lockfile", cwd=source)
             run("node", str(ROOT / "scripts/source-build.mjs"), *flags, cwd=source)
-            run("pnpm", "build", *flags, cwd=source)
+            with plugin_modal(source):
+                run("pnpm", "build", *flags, cwd=source)
             check_build(source, automatic=automatic)
         except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt):
             if dist.exists():
@@ -539,7 +538,7 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
         return
     contents = desktop_contents(discord, paths)
     require(shutil.which("openssl") is not None, "Missing openssl; see the installation guide")
-    if action != "install":
+    if action == "repair":
         require(
             (paths.host / "scripts/credentials.py").is_file(),
             "Secure transport not installed; run ./install.sh",
@@ -547,14 +546,19 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
     if action in {"install", "update"}:
         for tool in ("git", "node", "pnpm"):
             require(shutil.which(tool) is not None, f"Missing {tool}; see the installation guide")
-    if action == "install":
+    if action in {"install", "update"}:
+        if action == "update":
+            require(paths.marker.is_file(), "Install VencOverlay first")
         binary = native_executable()
         paths.host.mkdir(parents=True, exist_ok=True)
         paths.marker.write_text(discord.scope + "\n")
         select_updates(paths)
         credentials.provision(paths.tls)
         build(paths, ROOT / "plugin/vencoverlay")
-        invoke_installer(discord, paths)
+        if action == "install" or not points_to(discord, paths.patcher):
+            invoke_installer(discord, paths)
+        else:
+            verify_patch(discord, paths.patcher)
         shutil.copy2(binary, paths.host / "vencoverlay")
     else:
         require(paths.marker.is_file(), "Install VencOverlay first")
@@ -563,13 +567,8 @@ def operate(paths: Paths, discord: Discord, action: str) -> None:
         )
         credentials.provision(paths.tls)
         policy = update_policy(paths)
-        if action == "update":
-            build(paths, None)
         check_build(paths.source, automatic=policy != "manual")
-        if action == "repair" or not points_to(discord, paths.patcher):
-            invoke_installer(discord, paths)
-        else:
-            verify_patch(discord, paths.patcher)
+        invoke_installer(discord, paths)
     ensure_update_permission(paths, discord)
     publish_launcher(paths, discord, contents)
     print("VencOverlay installed. Launch Discord and enable VencOverlay in Vencord Plugins.")

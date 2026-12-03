@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.plugin_modal import MODAL, REPOSITORY
+
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "https://github.com/Vendicated/Vencord.git"
 
@@ -20,7 +22,7 @@ def executable(path: Path, content: str) -> None:
 
 
 @pytest.fixture
-def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin_modal_source: str) -> Path:
     upstream = tmp_path / "upstream"
     upstream.mkdir()
     git(upstream, "init", "-qb", "main")
@@ -33,6 +35,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "production-build-checked\nreject-production-build\n",
         encoding="utf-8",
     )
+    modal = upstream / MODAL
+    modal.parent.mkdir(parents=True)
+    modal.write_text(plugin_modal_source)
     git(upstream, "add", ".")
     git(upstream, "commit", "--no-gpg-sign", "-qm", "initial")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
@@ -41,12 +46,20 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "project"
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
-    for name in ("frontend.sh", "prerequisites.sh", "source-build.mjs"):
+    for name in (
+        "frontend.sh",
+        "prerequisites.sh",
+        "source-build.mjs",
+        "artifacts.py",
+        "plugin_modal.py",
+    ):
         shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    (root / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
     plugin = root / "plugin/vencoverlay"
     plugin.mkdir(parents=True)
     for name in ("index.ts", "native.ts"):
         (plugin / name).write_text("export {};\n", encoding="utf-8")
+    (plugin / "index.ts").write_text("// __VENCOVERLAY_VERSION__\n", encoding="utf-8")
     executable(
         root / "bin/node",
         """case "$1" in
@@ -71,6 +84,9 @@ esac""",
 build)
     test -f production-build-checked
     test -f src/userplugins/vencoverlay/index.ts
+    modal=src/components/settings/tabs/plugins/PluginModal.tsx
+    grep -Fq 'plugin.name === "VencOverlay"' "$modal"
+    grep -Fq 'https://github.com/caminashell/vencoverlay#readme' "$modal"
     mkdir -p dist
     printf 'built\\n' > dist/patcher.js;;
 *) exit 9;;
@@ -119,13 +135,17 @@ def test_build_refreshes_plugin_and_uses_standard_upstream_build(project: Path) 
     checkout = setup(project)
     target = checkout / "src/userplugins/vencoverlay"
     (target / "obsolete.ts").touch()
-    (project / "plugin/vencoverlay/index.ts").write_text("// changed\n", encoding="utf-8")
+    (project / "plugin/vencoverlay/index.ts").write_text(
+        "// changed __VENCOVERLAY_VERSION__\n", encoding="utf-8"
+    )
     result = run_frontend(project, "--build")
     assert result.returncode == 0, result.stderr
     assert not (target / "obsolete.ts").exists()
-    assert (target / "index.ts").read_text(encoding="utf-8") == "// changed\n"
+    assert (target / "index.ts").read_text(encoding="utf-8") == "// changed 1.2.3\n"
     assert (checkout / "dist/patcher.js").is_file()
     assert not (project / "dist").exists()
+    assert git(checkout, "status", "--porcelain") == ""
+    assert REPOSITORY not in (checkout / MODAL).read_text()
 
 
 def test_unrelated_plugin_is_preserved(project: Path) -> None:
@@ -148,6 +168,7 @@ def test_typecheck_failure_prevents_build(project: Path) -> None:
     checkout = setup(project)
     executable(checkout / "node_modules/.bin/tsc", "exit 7")
     assert run_frontend(project, "--build").returncode == 7
+    assert git(checkout, "status", "--porcelain") == ""
     assert not (checkout / "dist").exists()
 
 

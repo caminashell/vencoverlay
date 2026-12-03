@@ -37,7 +37,7 @@ TEST_BASELINE = {
 NATIVE = "dist/vencoverlay"
 PLUGIN = {
     f"plugin/vencoverlay/{name}.ts"
-    for name in ("index", "native", "protocol", "settings", "voice", "webcam")
+    for name in ("index", "native", "protocol", "settings", "voice", "stream")
 }
 SOURCE = "source/vencoverlay-source.zip"
 MANIFEST = "release-manifest.json"
@@ -52,6 +52,7 @@ INPUTS = (
     | {
         "pyproject.toml",
         "scripts/source-build.mjs",
+        "scripts/plugin_modal.py",
         native_artifacts.METADATA,
         "scripts/native_artifacts.py",
         "LICENSE",

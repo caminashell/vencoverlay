@@ -7,27 +7,31 @@
 import { Link } from "@components/Link";
 import { Logger } from "@utils/Logger";
 import definePlugin, { PluginNative, ReporterTestable } from "@utils/types";
-import { ChannelStore, GuildMemberStore, GuildStore, React, SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
+import { ChannelRTCStore, ChannelStore, GuildMemberStore, GuildStore, React, SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
 
-import { ControlMessage, DEFAULT_PREFERENCES, normaliseBoolean, StateMessage } from "./protocol";
-import { createSettings, readSettings } from "./settings";
+import { ControlMessage, StateMessage, StreamState } from "./protocol";
+import { createSettings, filterDisplayName, readSettings } from "./settings";
+import { discoverStream, sameStream, StreamCapture, streamState } from "./stream";
 import { VoiceTracker } from "./voice";
-import { cameraUserId, discoverCameras, WebcamCapture } from "./webcam";
 
 const Native = VencordNative.pluginHelpers.VencOverlay as PluginNative<typeof import("./native")>;
 const logger = new Logger("VencOverlay");
+const PLUGIN_VERSION = "__VENCOVERLAY_VERSION__";
 
 const settings = createSettings({
     appearance: pushState,
-    webcam: webcamSettingsChanged,
-    frameRate: restartFrameLoop,
+    streamFrameRate: restartStreamLoop,
     port: changePort,
 });
 
-const voice = new VoiceTracker((id, guildId) => ({ name: displayName(id, guildId), avatar: avatarUrl(id, guildId) }));
+const voice = new VoiceTracker((id, guildId) => ({
+    name: filterDisplayName(displayName(id, guildId), settings.store.nameRemovalPattern, settings.store.nameRemovalRegex),
+    avatar: avatarUrl(id, guildId),
+}));
 let voiceGuildId: string | null = null;
 let publishedSession: number | null = null;
 let publishedRevision: number | null = null;
+let publishedStream: StreamState | undefined;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 let heartbeat: ReturnType<typeof setInterval> | null = null;
 let running = false;
@@ -37,15 +41,8 @@ let stateDirty = true;
 let lastStateSent = 0;
 let syncing = false;
 let ipcFailureReported = false;
-let frameLoop: ReturnType<typeof setInterval> | null = null;
-let cameraSettingsRevision = 0;
-let publishedCameraSettingsRevision: number | null = null;
-const webcam = new WebcamCapture({
-    videos: () => Array.from(document.querySelectorAll("video")),
-    createCanvas: (width, height) => new OffscreenCanvas(width, height),
-    now: () => performance.now(),
-    onError: error => logger.debug("Frame capture failed", error),
-});
+let streamLoop: ReturnType<typeof setInterval> | null = null;
+const streamCapture = new StreamCapture();
 
 function readOptional<T>(read: () => T): T | undefined {
     try {
@@ -105,15 +102,16 @@ function refreshVoice() {
         voice.observe(null, null, null, null);
     }
     if (voice.revision !== previous) {
-        webcam.clear();
         stateDirty = true;
     }
 }
 
 function buildState(): StateMessage {
     refreshVoice();
-    const { preferences, showSelf, showOwnWebcam } = readSettings(settings.store);
-    return voice.snapshot(preferences, voiceGuildId, showSelf, showOwnWebcam);
+    const { preferences, showSelf } = readSettings(settings.store);
+    const snapshot = voice.snapshot(preferences, voiceGuildId, showSelf);
+    const stream = streamState(selectedStream());
+    return stream ? { ...snapshot, stream } : snapshot;
 }
 
 function reportIpcFailure(error: unknown) {
@@ -124,7 +122,6 @@ function reportIpcFailure(error: unknown) {
 
 function changePort(port: number) {
     if (!running) return;
-    webcam.clear();
     connectionEpoch = null;
     publishedSession = null;
     stateDirty = true;
@@ -141,7 +138,6 @@ async function synchroniseState() {
         const epoch = await Native.connectionStatus();
         if (!running || generation !== lifecycle) return;
         if (epoch === null) {
-            webcam.clear();
             connectionEpoch = null;
             publishedSession = null;
             return;
@@ -149,19 +145,17 @@ async function synchroniseState() {
         if (epoch !== connectionEpoch || stateDirty || Date.now() - lastStateSent >= 2000) {
             // Do not publish incremental events to a connection still receiving its initial state.
             if (epoch !== connectionEpoch) {
-                webcam.clear();
                 publishedSession = null;
             }
             const message = buildState();
             const { session, revision } = voice;
-            const preferencesRevision = cameraSettingsRevision;
             stateDirty = false;
             const sent = await Native.send(message, epoch);
             if (!running || generation !== lifecycle) return;
             connectionEpoch = sent ? epoch : null;
             publishedSession = sent && session === voice.session ? session : null;
             publishedRevision = sent && revision === voice.revision ? revision : null;
-            publishedCameraSettingsRevision = sent ? preferencesRevision : null;
+            publishedStream = sent ? message.stream : undefined;
             if (sent) lastStateSent = Date.now();
             if (!sent || revision !== voice.revision) stateDirty = true;
         }
@@ -208,93 +202,134 @@ function sendControl(message: ControlMessage) {
     });
 }
 
-// Only explicitly identified camera tiles are captured; unknown videos remain placeholders.
-function videoUsers() {
-    const { showSelf, showOwnWebcam } = readSettings(settings.store);
-    return voice.videoUsers(showSelf, showOwnWebcam);
-}
-
-// Run VencOverlayDebug() in Discord DevTools to inspect camera matching.
 function debugVideos() {
     const { channelId } = voice;
-    const candidates = channelId ? videoUsers() : new Set<string>();
-    const elements = Array.from(document.querySelectorAll("video"));
-    const videos = elements.map(video => ({
-        size: `${video.videoWidth}x${video.videoHeight}`,
-        readyState: video.readyState,
-        hasStream: !!video.srcObject,
-        tile: video.closest("[data-selenium-video-tile]")?.getAttribute("data-selenium-video-tile") ?? null,
-        matched: cameraUserId(video, candidates),
-    }));
-    const found = [...discoverCameras(elements, candidates).keys()];
     const effective = readSettings(settings.store);
     const connection = {
         port: effective.port,
         epoch: connectionEpoch,
         snapshotReady: connectionEpoch !== null && !stateDirty && !syncing && publishedSession === voice.session
-            && publishedRevision === voice.revision && publishedCameraSettingsRevision === cameraSettingsRevision,
+            && publishedRevision === voice.revision,
     };
-    const report = { channelId, candidates: [...candidates], videos, found, connection, settings: effective };
+    const stream = {
+        selected: streamState(selectedStream()) ?? null,
+        published: connectionEpoch === null ? null : publishedStream ?? null,
+    };
+    const report = { channelId, stream, connection, settings: effective };
     console.log("[VencOverlay]", report);
     return report;
 }
 
-function webcamSettingsChanged() {
-    cameraSettingsRevision++;
-    webcam.clear();
-    pushState();
+function selectedStream() {
+    const { channelId } = voice;
+    if (channelId === null || !readSettings(settings.store).showStreams) return null;
+    const self = readOptional(() => UserStore?.getCurrentUser()?.id);
+    if (!self || readOptional(() => SelectedChannelStore?.getVoiceChannelId()) !== channelId) return null;
+    return discoverStream(readOptional(() => ChannelRTCStore?.getParticipants(channelId)),
+        Array.from(document.querySelectorAll("video")), channelId, self, id => voice.isSharing(id));
 }
 
-async function captureFrames() {
+async function captureStream() {
     const epoch = connectionEpoch;
     const generation = lifecycle;
-    const { revision, session, channelId } = voice;
-    const preferencesRevision = cameraSettingsRevision;
-    const current = () => running && epoch !== null && connectionEpoch === epoch && generation === lifecycle
-        && channelId !== null && revision === voice.revision && session === voice.session
+    const { channelId, session, revision } = voice;
+    const current = () => running && epoch !== null && generation === lifecycle && connectionEpoch === epoch
+        && channelId !== null && voice.session === session && voice.revision === revision
         && publishedSession === session && publishedRevision === revision
-        && preferencesRevision === cameraSettingsRevision && publishedCameraSettingsRevision === preferencesRevision
-        && normaliseBoolean(settings.store.showWebcams, DEFAULT_PREFERENCES.showWebcams)
         && readOptional(() => SelectedChannelStore?.getVoiceChannelId()) === channelId;
     if (epoch === null || !current()) {
-        webcam.clear();
+        streamCapture.clear();
         return;
     }
     try {
-        const { preferences, showSelf, showOwnWebcam } = readSettings(settings.store);
-        await webcam.capture({
-            scope: `${generation}:${epoch}:${session}:${revision}:${preferencesRevision}`,
-            candidates: voice.videoUsers(showSelf, showOwnWebcam),
-            tileWidth: preferences.webcamWidth,
-            isCurrent: current,
-            canSend: () => Native.canSendFrame(epoch),
-            send: (id, bytes, width, height) => Native.sendFrame(id, bytes, width, height, epoch),
+        const selection = selectedStream();
+        const stream = streamState(selection);
+        if (!sameStream(stream, publishedStream)) {
+            streamCapture.clear();
+            if (!syncing) pushState();
+            return;
+        }
+        if (!selection || !stream) {
+            streamCapture.clear();
+            return;
+        }
+        await streamCapture.capture({
+            selection,
+            width: readSettings(settings.store).preferences.streamWidth,
+            current: () => current() && sameStream(stream, publishedStream),
+            select: selectedStream,
+            canSend: () => Native.canSendVideoFrame(epoch),
+            send: (bytes, w, h, format) => Native.sendVideoFrame(stream.id, bytes, w, h, epoch, format),
         });
     } catch (error) {
         reportIpcFailure(error);
     }
 }
 
-function restartFrameLoop(fps = readSettings(settings.store).webcamFps) {
+function restartStreamLoop(fps = readSettings(settings.store).streamFps) {
     if (!running) return;
-    webcam.clear();
-    if (frameLoop) clearInterval(frameLoop);
-    frameLoop = setInterval(captureFrames, 1000 / fps);
+    if (streamLoop) clearInterval(streamLoop);
+    streamLoop = setInterval(captureStream, 1000 / fps);
+}
+
+const disconnectedStatus = { connected: false, connecting: false, protocol: null, version: null };
+
+function VersionAbout() {
+    const [status, setStatus] = React.useState<Awaited<ReturnType<typeof Native.versionStatus>>>(disconnectedStatus);
+    React.useEffect(() => {
+        let mounted = true;
+        let pending = false;
+        async function refresh() {
+            if (pending) return;
+            pending = true;
+            try {
+                const next = await Native.versionStatus();
+                if (mounted) setStatus(next);
+            } catch {
+                if (mounted) setStatus(disconnectedStatus);
+            } finally {
+                pending = false;
+            }
+        }
+        void refresh();
+        const timer = setInterval(refresh, 1000);
+        return () => {
+            mounted = false;
+            clearInterval(timer);
+        };
+    }, []);
+    const executable = !status.connected ? "Not connected" : status.version ?? "Version unavailable";
+    const mismatch = status.version !== null && status.version !== PLUGIN_VERSION;
+    const secure = status.connected && status.protocol === "TLSv1.3";
+    const connection = secure ? "Secure · TLS 1.3" : status.connected ? "Connected" : status.connecting ? "Connecting" : "Not connected";
+    const color = secure ? "var(--text-positive, #43b581)" : status.connecting ? "var(--text-warning, #faa61a)" : status.connected ? "var(--text-normal)" : "var(--text-danger, #ed4245)";
+    const lock = React.createElement("svg", {
+        width: 12, height: 12, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
+        strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true,
+    },
+    React.createElement("rect", { x: 5, y: 11, width: 14, height: 10, rx: 2 }),
+    React.createElement("path", { d: secure ? "M8 11V7a4 4 0 0 1 8 0v4" : "M8 11V7a4 4 0 0 1 8 0" }));
+    const row = (label: string, value: string | ReturnType<typeof React.createElement>) => React.createElement("div", {
+        style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 },
+    }, React.createElement("span", null, label), React.createElement("span", { style: { textAlign: "right" } }, value));
+    return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 6, marginTop: 8 } },
+        row("Plugin version", PLUGIN_VERSION),
+        row("Application version", `${executable}${mismatch ? " (version mismatch)" : ""}`),
+        row("Connection", React.createElement("span", { style: { display: "inline-flex", alignItems: "center", gap: 4, color } },
+            status.connecting || (status.connected && !secure) ? null : lock, connection)),
+        React.createElement(Link, { href: "https://github.com/caminashell/vencoverlay" }, "VencOverlay source and support")
+    );
 }
 
 export default definePlugin({
     name: "VencOverlay",
-    description: "Shows your Discord voice call over games: participants, speaking, mute/deafen and webcams. Requires the VencOverlay application.",
+    description: "Shows Discord voice calls and watched screen shares over games. Requires the VencOverlay application.",
     tags: ["Voice", "Utility"],
     authors: [
         { name: "caminashell", id: 0n },
         { name: "akiloyutu", id: 0n },
     ],
-    settingsAboutComponent: () => React.createElement(
-        Link,
-        { href: "https://github.com/caminashell/vencoverlay" },
-        "VencOverlay source and support"
-    ),
+    settingsAboutComponent: VersionAbout,
     reporterTestable: ReporterTestable.None,
     settings,
 
@@ -339,9 +374,9 @@ export default definePlugin({
         connectionEpoch = null;
         publishedSession = null;
         voice.reset();
-        webcam.clear();
-        publishedCameraSettingsRevision = null;
         publishedRevision = null;
+        publishedStream = undefined;
+        streamCapture.clear();
         voiceGuildId = null;
         stateDirty = true;
         Native.start(readSettings(settings.store).port).catch(reportIpcFailure);
@@ -349,7 +384,7 @@ export default definePlugin({
         pushState();
         // Detect new connections promptly; retain the two-second state heartbeat.
         heartbeat = setInterval(synchroniseState, 250);
-        restartFrameLoop();
+        restartStreamLoop();
     },
 
     stop() {
@@ -359,13 +394,14 @@ export default definePlugin({
         publishedSession = null;
         delete (window as any).VencOverlayDebug;
         if (heartbeat) clearInterval(heartbeat);
-        if (frameLoop) clearInterval(frameLoop);
+        if (streamLoop) clearInterval(streamLoop);
+        streamLoop = null;
         if (pushTimer) clearTimeout(pushTimer);
-        heartbeat = frameLoop = pushTimer = null;
+        heartbeat = pushTimer = null;
         voice.reset();
-        webcam.clear();
-        publishedCameraSettingsRevision = null;
         publishedRevision = null;
+        publishedStream = undefined;
+        streamCapture.clear();
         voiceGuildId = null;
         Native.disconnect().catch(reportIpcFailure);
     },

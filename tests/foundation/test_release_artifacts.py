@@ -514,3 +514,34 @@ def test_source_archive_allows_provisioner_not_credentials() -> None:
     assert not release_package.source_allowed("scripts/credentials/key.pem")
     assert not release_package.source_allowed("scripts/tls/client/key.pem")
     assert not release_package.source_allowed("scripts/private_key.py")
+
+
+@pytest.mark.parametrize(
+    ("missing", "extra", "error"),
+    [
+        ("", "", ""),
+        ("GstVideo-1.0.typelib", "", "Missing graphics typelibs"),
+        ("", '<data_file name="Gtk-4.0.typelib"/>', "Unexpected GTK4"),
+        ("", '<included_dll dest_path="libgstreamer-1.0.so.0"/>', "system-provided"),
+        ("", '<data_file name="gstreamer-1.0/libgstgtk.so"/>', "system-provided"),
+        ("", '<included_dll name="libgstvideo-1.0.so.0" ignored="yes"/>', ""),
+    ],
+)
+def test_verify_graphics_bundle(tmp_path: Path, missing: str, extra: str, error: str) -> None:
+    report = tmp_path / "report.xml"
+    names = {
+        "Gtk-3.0.typelib",
+        "Gdk-3.0.typelib",
+        "PangoCairo-1.0.typelib",
+        "GdkPixbuf-2.0.typelib",
+        "Pango-1.0.typelib",
+        "Gst-1.0.typelib",
+        "GstVideo-1.0.typelib",
+    }
+    entries = "".join(f'<data_file name="{name}"/>' for name in sorted(names - {missing}))
+    report.write_text(f"<report>{entries}{extra}</report>", encoding="utf-8")
+    if error:
+        with pytest.raises(ValueError, match=error):
+            native_artifacts.verify_graphics(report)
+    else:
+        native_artifacts.verify_graphics(report)

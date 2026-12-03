@@ -1,10 +1,10 @@
 # VencOverlay technical specification
 
-**Implementation baseline:** secure-transport development branch based on
-published `0.1.0.dev2`. Source-based installation and native-only packaging
-were released in dev2; TLS is implemented and live-tested on Fedora 43 GNOME
-Wayland with system Discord Flatpak but is not yet published. The project
-version remains `0.1.0.dev2` until release preparation.
+**Implementation baseline:** published `0.1.0.dev3` with version-display
+and experimental watched-stream changes under development. Source-based
+installation and native-only packaging were released in dev2; mutual TLS was
+released in dev3. Fedora 43 GNOME
+Wayland with Discord Flatpak remains the tested platform.
 
 For ordinary use, see the [installation steps](../README.md#installation).
 For current commands, see [development](development.md) and
@@ -20,8 +20,8 @@ responsible for rendering it. No Discord bot, remote overlay server, game API,
 Discord credentials or audio capture is required. The application does not
 modify the underlying game's process or render pipeline.
 
-The maintained runtime is Linux GTK3/Cairo/Pango using Python 3.13+ source and
-PyGObject bindings. The plugin is TypeScript compiled as part of Vencord's
+The maintained runtime is Linux GTK3/Cairo/Pango and GStreamer OpenGL using
+Python 3.13+ source and PyGObject bindings. The plugin is TypeScript compiled as part of Vencord's
 Electron renderer and native/main-process bundles. The shipping Linux host
 executable uses Nuitka onefile. The installer builds Vencord locally with the
 custom plugin source. Windows path handling exists, but the graphical backend
@@ -35,21 +35,22 @@ flowchart TB
         Stores[Discord stores and Flux events] --> Plugin[index.ts]
         Plugin <--> Voice[voice.ts: membership and speaking]
         Settings[settings.ts: effective preferences] --> Plugin
-        Videos[Existing call-view video elements] --> Camera[webcam.ts]
-        Plugin --> Camera
+        Videos[Existing Discord video elements] --> Streams[stream.ts]
+        Plugin --> Streams
+        Streams --> IPC
         Plugin --> IPC[Vencord IPC]
-        Camera --> IPC
         IPC --> Native[native.ts: socket ownership and validation]
     end
-    Native -->|IPv4 TLS 1.3 127.0.0.1:6889 / UTF-8 NDJSON| Server
+    Native -->|IPv4 TLS 1.3 127.0.0.1:6889 / NDJSON and binary raw video| Server
     subgraph Host[Standalone host application]
         Server[server.py / worker thread] --> Inbox[runtime.py / bounded inbox]
         Inbox --> Controller[GTK owner thread / RuntimeController]
         Controller --> State[overlay_state.py]
-        Controller --> Frames[WebcamFrames / latest decoded JPEG]
+        Controller --> Frames[video.py / GpuVideo]
         Controller --> Window[window.py / mapping and stacking]
         State --> Renderer[renderer.py / Cairo and Pango]
-        Frames --> Renderer
+        Frames -->|Dimensions| Renderer
+        Frames -->|GPU playback| Surface
         Renderer --> Cache[AvatarCache / two workers]
         Cache --> Renderer
         Renderer --> Surface[GTK drawing surface]
@@ -77,7 +78,7 @@ thread.
 | `plugin/vencoverlay/index.ts` | Plugin lifecycle, Discord store access, Flux subscriptions, synchronisation, avatar URL normalisation and IPC coordination |
 | `plugin/vencoverlay/voice.ts` | Authoritative membership snapshots, speaking, session/revision counters and membership notifications |
 | `plugin/vencoverlay/settings.ts` | Settings definitions, migration, effective values and change callbacks |
-| `plugin/vencoverlay/webcam.ts` | Identified camera discovery, bounded capture and asynchronous JPEG encoding |
+| `plugin/vencoverlay/stream.ts` | Watched remote stream identification and bounded raw video capture |
 | `plugin/vencoverlay/protocol.ts` | TypeScript wire types, bounds, normalisation and validation |
 | `plugin/vencoverlay/native.ts` | Electron IPC, socket lifetime, connection epochs, retry, validation and backpressure |
 | `src/vencoverlay/cli.py`, `application.py` | CLI, configuration, logging and runtime boundary |
@@ -87,8 +88,9 @@ thread.
 | `src/vencoverlay/runtime.py` | GTK main loop, inbox, dispatch, signals and resource ownership |
 | `src/vencoverlay/overlay_state.py` | Current channel, participants, animations and toasts |
 | `src/vencoverlay/renderer.py` | Visual layout, drawing, styles and image presentation |
-| `src/vencoverlay/image_cache.py`, `image_decode.py` | Bounded avatar retrieval, PNG/JPEG checks, GdkPixbuf decoding and frame storage |
-| `src/vencoverlay/demo.py` | Synthetic, offline runtime feed and generated images |
+| `src/vencoverlay/image_cache.py`, `image_decode.py` | Bounded avatar retrieval, PNG checks and GdkPixbuf decoding |
+| `src/vencoverlay/video.py` | Bounded raw video playback, GPU widget positioning and lifecycle |
+| `src/vencoverlay/demo.py` | Synthetic offline control messages and I420 frames |
 | `scripts/flatpak_install.py`, `scripts/discord-with-overlay.sh` | Deployment, integrity checks, ownership and launcher supervision |
 | `scripts/credentials.py` | Local CA and endpoint credential generation, validation and renewal |
 | `build.sh`, `scripts/frontend.sh`, `scripts/source-build.mjs`, `scripts/artifacts.py` | Native and local frontend builds, artifact helpers |
@@ -120,9 +122,9 @@ operation. Closing Discord to the tray does not end the foreground process.
 ### 3.2 Plugin lifecycle and reconnect
 
 Enabling the plugin initialises voice state and capture generation, exposes
-`VencOverlayDebug()`, requests a native connection, and starts state and camera
-timers. Disabling it cancels these timers, clears membership and camera state,
-removes diagnostics and disconnects the native helper. The host then clears its
+`VencOverlayDebug()`, requests a native connection, and starts state and stream
+timers. Disabling it cancels these timers, clears membership and capture state,
+removes the debug function and disconnects the native helper. The host then clears its
 state and hides the window; the launcher-owned process can remain alive until
 Discord exits. Re-enabling does not require restarting the host.
 
@@ -186,8 +188,7 @@ prove their originating channel.
 State snapshots carry the channel and the ordered visible participant list
 (local user first, then alphabetical names), plus shared preferences. Mute
 combines server/self mute and suppression; deafen combines server/self deafen;
-`serverMuted` represents server mute or server deafen. `video` and `live`
-represent camera/stream state, subject to presentation settings for video.
+`serverMuted` represents server mute or server deafen. `live` indicates screen sharing.
 Metadata lookups fall back safely when optional stores are missing. Recognised
 Discord CDN avatar URLs are normalised to static PNG at size 128; this avoids
 WebP returned by Discord despite a requested PNG format.
@@ -203,31 +204,40 @@ WebP returned by Discord despite a requested PNG format.
 | `scale` | 1 | 0.6–1.8 |
 | `opacity` | 0.85 | 0.3–1 |
 | `accentColor` | `#23a55a` | Six hex digits, optional `#`; wire name `accent` |
-| `showOnlySpeaking` | false | Boolean; wire name `onlySpeaking` |
+| `showOnlySpeaking` | false | Boolean; speaking participants and the existing speaking hold only; wire name `onlySpeaking` |
 | `showSelf` | true | Include local participant |
-| `showWebcams` | true | Show available camera tiles |
-| `showOwnWebcam` | true | Include own camera when enabled and self is shown |
-| `webcamFps` | 15 | 5, 10, 15, 20, 24 or 30 |
-| `webcamWidth` | 280 | 160–480 pixels before overlay scaling; UI uses discrete markers |
+| `showStreams` | false | Experimental, show one already-watched remote screen share |
+| `streamPosition` | `top-right` | Independent position; same six anchors as voice overlay |
+| `streamWidth` | 320 | 240, 320, 480 or 640 pixels before overlay scaling |
+| `streamOpacity` | 1 | Video opacity, 0.3–1; sharer label remains readable |
+| `streamListPosition` | `below` | Participant list above or below the thumbnail when anchors match |
+| `streamFps` | 30 | 5, 10, 15, 20, 24 or 30 |
 | `toasts` | true | Enable other-participant join/leave notifications |
+| `nameRemovalPattern` | empty | Remove matching text from participant names, including stream labels and new toasts |
+| `nameRemovalRegex` | false | Interpret the pattern as a case-sensitive JavaScript regular expression; invalid or empty-result filters retain the original name |
 | `port` | 6889 | Integer 1–65535; decimal string accepted by normaliser |
 
-Appearance changes publish new state. Webcam eligibility, visibility and tile
-width invalidate capture and require fresh state; FPS changes replace the timer.
+Appearance and self-visibility changes publish new state; stream FPS changes replace the capture timer.
 Port/FPS and local filters are not transmitted as shared appearance settings.
 Invalid saved values use effective defaults without rewriting the stored profile.
+Removed webcam preferences are ignored; other saved settings remain intact.
 `migratePluginSettings("VencOverlay", "OverlayBridge")` preserves original
 settings if the new entry is absent; the new entry takes precedence. This call
 is tested, but live migration from the original profile is unverified.
 
 ## 5. Wire protocol
 
-The development transport is a mutually authenticated TLS 1.3 stream on IPv4 `127.0.0.1`, configurable port
-(default 6889), one active accepted client at a time. Each message is a UTF-8
-JSON object followed by LF (`\n`); TCP chunk boundaries have no message meaning.
+The transport is a mutually authenticated TLS 1.3 stream on IPv4 `127.0.0.1`, configurable port
+(default 6889), one active accepted client at a time. Control messages are UTF-8
+JSON objects followed by LF (`\n`); TCP chunk boundaries have no message meaning.
 Maximum JSON payload is 8 MiB excluding the newline. TLS authentication
-precedes message processing. There is no application protocol version field
-or server acknowledgement. Keep both components from compatible builds. The native side uses strict type/field
+precedes message processing. After authentication, the executable sends one
+JSON version greeting (`{"t":"version","version":"0.1.0.dev3"}` is an example),
+using its installed Python distribution metadata. The plugin bounds the greeting
+to 256 bytes before LF and accepts a version once per connection. Absent or
+invalid greetings leave the version unavailable without blocking normal overlay
+operation. The version is product reporting, not a server acknowledgement.
+Keep both components from compatible builds. The native side uses strict type/field
 validation; the Python parser independently checks required values, duplicate
 participant IDs and bounds, and is not an identical exact-key validator.
 
@@ -235,26 +245,28 @@ participant IDs and bounds, and is not an identical exact-key validator.
 
 | `t` | Fields besides `t` | Meaning |
 |---|---|---|
-| `state` | `channel`, `users`, `config` | Full authoritative presentation snapshot; null channel means inactive |
+| `state` | `channel`, `users`, `config`, optional `stream` | Full authoritative presentation snapshot; null channel means inactive |
 | `speaking` | `id` (string), `on` (boolean) | Change speaking state for a known participant |
 | `toast` | `kind` (`join`/`leave`), `text` (string), `avatar` (string/null) | Transient membership notification |
-| `frame` | `id` (string), `w`, `h` (integers), `data` (Base64 JPEG) | Latest camera image for a known video participant |
 
 `channel` is null or `{id: string, name: string, guild: string|null, icon: string|null}`.
 Each member of `users` has string `id`, string `name`, nullable string `avatar`,
-and boolean `me`, `speaking`, `mute`, `deaf`, `serverMuted`, `video`, `live`.
-IDs must be unique within a snapshot. `config` contains the ten shared
-preferences `position`, `scale`, `opacity`, `accent`, `style`, `showNames`,
-`avatarSize`, `onlySpeaking`, `showWebcams`, `webcamWidth`, with the ranges in
-section 4. Python supplies its own defaults for omitted preference keys;
+and boolean `me`, `speaking`, `mute`, `deaf`, `serverMuted`, `live`.
+IDs must be unique within a snapshot. `config` contains the shared appearance
+preferences listed in section 4. Python supplies its own defaults for omitted preference keys;
 the initial overlay state uses `#30d158`, while omitted wire preferences
 and normal plugin state use `#23a55a` unless customised. Normal native messages
-include all required fields.
+include all required fields. The optional `stream` object has string fields `id`
+and `owner`; `id` is prefixed with `stream:` and includes the logical stream key
+and RTC subscription identifier. `owner` must refer to a remote participant
+whose `live` flag is true. Its absence clears the selection. Frame messages
+use this separate ID so late frames from a replaced subscription cannot replace
+current stream images. Full snapshots recover selection after resets.
 
 Example inactive snapshot (one JSON line, followed by LF):
 
 ```json
-{"t":"state","channel":null,"users":[],"config":{"position":"top-left","scale":1,"opacity":0.85,"accent":"#23a55a","style":"discord","showNames":"always","avatarSize":"large","onlySpeaking":false,"showWebcams":true,"webcamWidth":280}}
+{"t":"state","channel":null,"users":[],"config":{"position":"top-left","scale":1,"opacity":0.85,"accent":"#23a55a","style":"discord","showNames":"always","avatarSize":"large","onlySpeaking":false,"streamPosition":"top-right","streamWidth":320,"streamOpacity":1,"streamListPosition":"below"}}
 ```
 
 Example incremental messages (each is independently terminated by LF):
@@ -264,40 +276,73 @@ Example incremental messages (each is independently terminated by LF):
 {"t":"toast","kind":"join","text":"Participant joined","avatar":null}
 ```
 
-An incremental event alone does not establish an active channel. `frame.data`
-is Base64 of the actual JPEG bytes, not a data URI. Maximum decoded JPEG is
-2 MiB, width 1–960, height 1–1920. The image header dimensions must equal
-`w` and `h`; the image decoder additionally checks content and limits.
+An incremental event alone does not establish an active channel. Video uses
+the binary raw video records described below.
 
-### 5.2 Flow control and failure semantics
+### 5.2 Binary raw video transport (F7.5.1)
 
-Native writes enforce projected buffered size: frames are expendable above
-4 MiB; controls may use up to 8 MiB plus LF. A control overflow resets the
+The new video record format shares the existing authenticated connection with
+JSON messages. The first byte of a binary record identifies its pixel format:
+
+| Field | Encoding |
+|---|---|
+| Marker | 0: I420, 1: BGRX, 2: BGRA, 3: RGBX, 4: RGBA, 5: NV12, 6: I420A |
+| Stream ID byte length, width, height | Three unsigned 16-bit big-endian integers |
+| Stream ID | UTF-8, 1–256 bytes, `stream:` prefix with nonempty suffix |
+| Pixels | Tightly packed native-format planes without padding |
+
+Each dimension is limited to 3840, with an I420-equivalent 4K UHD
+resolution limit (`w*h + 2*ceil(w/2)*ceil(h/2) <= 12,441,600`). I420 and NV12
+have that same payload size (Y/U/V and Y/interleaved UV, respectively); I420A
+adds `w*h` alpha bytes after the V plane. Packed RGB formats
+use `4*w*h` bytes (at most 33,177,600 bytes). Odd dimensions are representable.
+No binary payload bytes are interpreted as LF delimiters.
+Invalid binary records close the connection; partial records are discarded on
+connection loss. The limits apply before a full payload is collected.
+
+The server advertises `"video":"i420"` in its greeting only when a video consumer
+is registered. The additional `"rawVideo":true` capability permits non-I420
+records. I420 retains its original wire layout for compatibility. The sender
+requires a synchronised current connection epoch and the appropriate capability.
+It accepts a frame only with an empty pending write buffer; video under
+backpressure is dropped. Pending video bytes do not consume the control budget.
+
+The production runtime registers the GPU video consumer. Capture is gated by
+the advertised capability. The host submits raw buffers with explicit plane
+strides and offsets to GStreamer OpenGL playback, using BT.709 for YUV and sRGB
+for RGB. A pixel-format change restarts the pipeline with the new caps, even
+when the source dimensions are unchanged. The recorded I420 performance results
+do not establish the throughput or resource consumption of other formats.
+
+### 5.3 Flow control and failure semantics
+
+Native writes enforce separate limits: video requires an empty write
+buffer; outstanding controls may use up to 8 MiB plus LF, independently of
+pending video bytes. A control overflow resets the
 connection rather than silently dropping state transitions. Frames are checked
 for capacity before capture and again at the final write. The Python server
 requires a verified client certificate within a one-second handshake deadline.
 Unauthenticated connections do not dispatch messages or disconnect events.
 For authenticated connections, the server uses a 200 ms read timeout, reassembles
-LF messages, ignores malformed messages and closes the connection on an oversized
-line. A subsequent client can connect. Neither side queues unlimited frames.
+JSON lines and binary records, ignores malformed JSON messages and closes the
+connection on an oversized line or invalid binary record. A subsequent client can connect. Neither side queues unlimited frames.
 
 ## 6. Host dispatch, state and rendering
 
 `CommunicationServer` owns its listener and worker thread. `MessageInbox`
 uses a lock to transfer events to the GTK thread, with a disconnect barrier,
-32 pending controls, 8 pending latest-per-user frames, at most 32 events per
-GUI tick and at most 2 frame decodes per tick. The frame limit can defer later
-queued controls to the next tick to preserve order. On control overload pending
-state is discarded and incremental messages are withheld until a new full
-snapshot. Channel changes discard queued frames. The runtime checks current
-participant/video eligibility before accepting decoded frames.
+32 pending controls, one latest frame for the selected stream and at most
+32 events per GUI tick. On control overload pending state is discarded and
+incremental messages are withheld until a new full snapshot. Channel or stream
+changes discard queued frames. The runtime checks current selected stream
+eligibility before accepting video frames.
 
 `RuntimeController` applies control events to `OverlayState`, prunes or clears
 frames as membership changes, advances animations, polls avatars, synchronises
 window visibility and requests redraw only when visible and needed. GTK's
 main loop is the sole presentation owner. A full state replaces membership and
 preferences; same-channel retained members keep animation state. Disconnect and
-null channel clear participants and notifications. Participant order follows the
+null channel clear participants, stream selection and notifications. Participant order follows the
 latest snapshot. Channel transitions clear
 prior channel data before applying the new snapshot. A manual visibility toggle
 is independent of current call state.
@@ -313,12 +358,15 @@ is independent of current call state.
 | Stacking maintenance | 500 ms; raise only while mapped |
 
 Cairo clears the surface to transparency and draws participant blocks, avatars
-or initials, speaking glows, mute/deafen and camera/live indicators, webcam
-tiles and toasts. Pango/PangoCairo handle text layout. Geometry uses the actual
-GTK allocation, configured margin and scale, and selected position. Webcam
-images retain aspect-ratio-aware presentation, with centre cropping where
-needed; missing images render placeholders. Both visual styles use shared
-state and image lookups. Mac-style names use normal font weight and interpolate
+or initials, speaking glows, mute/deafen and live indicators, stream decorations
+and toasts. Pango/PangoCairo handle text layout. Geometry uses the actual GTK
+allocation, configured margin and scale, and selected position. `GpuVideo` uses
+`appsrc`, `glupload`, `glcolorconvert`, `glshader`, `glsinkbin` and `gtkglsink`
+for independent playback. A GPU alpha mask matches the style-specific rounded
+thumbnail border without changing the frame transport. Both the pending
+frame and appsrc queue are bounded to one frame. Video preserves its aspect
+ratio and disappears after four seconds without a current frame. Both visual
+styles use shared state, avatar lookups and video dimensions. Mac-style names use normal font weight and interpolate
 opacity from 50% when silent to 100% when speaking, multiplied by participant
 fade. The renderer does not control membership, transport or the window lifecycle.
 
@@ -375,30 +423,60 @@ only, expires entries after 24 hours and evicts oldest entries to a 64 MiB
 budget. Unrelated files are not managed and symbolic links are not accepted as
 cache entries. A failure yields initials/placeholder, not a blocked UI.
 
-### 8.2 Webcam frames
+### 8.2 Watched screen sharing (unreleased)
 
-Camera capture is entirely plugin-side. It uses existing playable HTML video
-elements in the Discord call view, requiring an explicit participant match via
-`data-selenium-video-tile`. Identifiers containing `:` (stream keys), unknown
-participants and unready/detached videos are excluded. Where duplicated, the
-ready video with the greatest source width wins. Discovery is cached for up to
-500 ms; media source, element identity and eligibility are rechecked before
-reuse and after asynchronous encoding. The plugin does not start camera or
-screen-share subscriptions or capture arbitrary desktop pixels.
+The opt-in plugin setting captures only an already-watched remote stream in the
+current voice channel. `ChannelRTCStore` stream participants (type 0) must have
+an RTC subscription ID and a matching live remote voice participant. A bounded
+walk of the video element's React ancestors must expose the same logical stream
+key and RTC ID; unmatched elements are skipped. This uses internal Discord and
+React interfaces and must be revalidated after upstream changes. The first
+eligible video is selected; no streams are automatically subscribed to.
 
-A single active capture cycle owns a reusable OffscreenCanvas; busy ticks skip.
-Requested width is up to twice the configured tile width, never upscaled past
-source width, and bounded by 960 × 1920 with aspect ratio preserved. JPEG quality
-is 0.72; default maximum rate is 15 FPS (configurable 5–30). Capture order rotates
-for fairness and capacity is checked before work and each send. Generation,
-connection epoch, membership revision and camera settings guards reject stale
-results. The native helper Base64-encodes validated JPEG bytes for transport.
-The host checks declared and actual dimensions and decodes into a memory-only
-latest-frame cache of up to 32 participants. Frames expire after 4 seconds and
-are pruned on video eligibility, channel or connection changes. No webcam frames
-are intentionally written to disk or logs. Live camera identification/capture
-has not yet been verified with actual participants; screen/window-share capture
-is not implemented.
+Capture samples the selected rate (up to 30 FPS) using a cloned live video track
+and `MediaStreamTrackProcessor` with a one-frame buffer. One capture cycle may
+be in flight. Supported source formats and dimensions are validated against the
+4K UHD budget. Frames wider than the configured thumbnail width are resized
+with a reusable OffscreenCanvas and transmitted as raw RGBA, preserving aspect
+ratio. Smaller frames retain their original format and dimensions and use a
+reusable tightly packed buffer. No JPEG encoder or Base64 fallback is used.
+Current membership, published selection, connection epoch and source identity
+are checked around asynchronous reads and copies. Frame objects are
+closed after use; cancellation releases the reader and stops only the cloned
+track. A source or track replacement creates a fresh capture session. There is no
+software video decoding or rendering fallback. Stream selection is included in
+the full state snapshot, including reconnects; removal or replacement prunes
+obsolete frames. The preview uses independent position, width and video opacity settings,
+with the shared overlay scale and screen bounds. Matching anchors stack the
+voice block above or below the stream according to `streamListPosition`.
+The combined block follows the selected anchor and existing animated speaker
+heights. With Only show speaking, an empty list reserves no space; the Mac
+header collapses with its rows while a shared stream is visible. Toast visibility is preserved. Other anchors remain independent. If the shared stack
+exceeds the monitor height, the voice block is clipped to the remaining space.
+It retains source aspect ratio. The owner name starts with opaque text on a 40%-opaque
+background and fades out over 15 seconds, independently of video opacity. A newly
+visible or replaced stream restarts the fade. No audio, image
+recording or new network connection is introduced.
+
+The earlier JPEG prototype demonstrated frame extraction when
+focused, unfocused, minimised and navigating channels. At one capture per second,
+1184 × 776 input yielded 640 × 419 JPEGs around 32 KiB and approximately 4 ms
+capture/encoding time. These are probe measurements, not sustained prototype
+benchmarks. The I420 feasibility probe subsequently delivered 1,775 frames in
+60 seconds to a GPU-rendered overlay over mTLS, with zero sink drops. Native
+receiver/rendering CPU was 12.86% versus 280.70% for the earlier JPEG implementation
+at a configured 30 FPS and 480 px width; the standalone prototype excludes some
+production functionality. Local self-preview retention froze on focus loss and
+is excluded.
+Full-screen 1280 × 720 source metadata was observed. Production I420 playback
+was accepted after short benchmarks and a 30-minute sustained run; see the
+[performance validation report](performance-validation.md) for historical results
+and qualifications. Subsequent format, resolution, transport, resizing and
+rounded-corner changes were accepted in host use, without repeating the formal
+benchmarks. Premium HD/60 FPS and longer background runs remain unverified. Host acceptance confirmed smoother 30 FPS target playback when
+unfocused and gaming fullscreen, as well as recovery after restoring Discord. Discord may suspend received streams when
+minimised; the overlay follows source availability without forcing playback. The prototype does not independently detect
+a frozen but otherwise valid Discord media source.
 
 ## 9. Configuration, logging and diagnostics
 
@@ -438,12 +516,13 @@ data and state, but Windows rendering/installation is not implemented.
 The application logger uses UTC timestamps with millisecond precision and a
 console stream; optional file logs rotate at 5 MiB with three backups. The
 log file is disabled by default and in demo mode. `--version` and `--demo` are
-supported CLI options. The demo uses generated images, a temporary cache and no
-socket or avatar network access, cycling between idle/active and both styles.
+supported CLI options. The demo uses synthetic I420 frames through the same GPU playback path, a
+temporary cache and no socket or avatar network access, cycling between
+idle/active and both styles.
 
 `VencOverlayDebug()` in Discord DevTools is present while the plugin is enabled.
 It exposes effective preferences, configured port, renderer-observed epoch,
-snapshot readiness and camera metadata, not image contents or an acknowledgement
+snapshot readiness and selected/published stream metadata, not image contents or an acknowledgement
 from the host. For window diagnosis on GNOME/XWayland use `xwininfo -name VencOverlay`
 and `xprop -name VencOverlay` if available. For deployment diagnosis use the
 read-only installer preflight. Do not infer running status from archive version
@@ -461,9 +540,15 @@ patches the selected Flatpak to load the checkout's distribution. Git and pnpm
 run as the desktop user; only the upstream installer and required system
 Flatpak override removal use sudo. The installer checks the patch reference
 and runtime visibility rather than relying on the upstream command's exit code.
+Before installation or update, the native probe checks GTK and constructs the
+GStreamer raw-video/OpenGL pipeline in an unmapped window. The onefile build includes
+Gst/GstVideo typelibs but uses system GStreamer libraries and plugins; a working
+OpenGL driver and actual graphical acceptance are still required.
 
-Repair reuses the existing distribution; update fast-forwards the checkout and
-rebuilds. Removal restores standard Vencord before removing the managed checkout
+Repair reuses the existing distribution; external update validates and installs
+the supplied executable and plugin source, fast-forwards the Vencord checkout
+and rebuilds. Use the current package to avoid reinstalling an older version.
+Vencord’s in-client updater continues to rebuild the installed plugin only. Removal restores standard Vencord before removing the managed checkout
 and launcher. Existing foreign patches and launchers are refused. Manual updates
 are the default and disable the in-client updater. Automatic updates require
 explicit consent for a per-user Flatpak host-execution permission, which is
@@ -516,6 +601,15 @@ Trust the source and artifact distribution channels; the release checksums
 are not digital signatures.
 
 ## 11. Build and distribution specification
+
+The plugin settings About area displays the plugin and running executable
+versions. Plugin staging replaces a version marker in the copied source using
+`pyproject.toml`; maintained source is unchanged. Vencord's own updater retains
+the staged version. The executable version is obtained over the existing TLS
+connection, cleared on disconnect and refreshed while the About area is open.
+The connection indicator reports the negotiated TLS protocol, shows connecting
+during a pending handshake and clears secure status on disconnect. A mismatch
+is informational, not a compatibility decision.
 
 `pyproject.toml` is the version and Python dependency authority; `uv.lock` locks
 the development/build environment. `setup.sh` prepares Fedora prerequisites and
@@ -584,16 +678,20 @@ with automatic updates in the Fedora VM. The clean tagged dev2 release was built
 verified release checksums. Manual-mode builds remove the in-client updater;
 manual-mode overlay operation after rebuilding was not separately recorded.
 
-The secure-transport branch passed host validation and a native build. Live
+The dev3 secure-transport release passed host validation and a native build. Live
 OpenSSL probes against the compiled executable negotiated TLS 1.3 with a valid
 client certificate, rejected a missing certificate and rejected TLS 1.2.
 Sandbox inspection confirmed direct credential isolation. Removing the client
 certificate caused both endpoint certificates to be regenerated on launch.
 Normal overlay operation was accepted qualitatively; no new controlled
-performance benchmark or explicit webcam capture evidence was supplied.
-Startup preservation and renewal across actual expiry, secure update/repair/
-removal and packaged secure release acceptance remain to be recorded live;
-automated tests cover these lifecycle operations.
+performance benchmark was supplied.
+Live update and repair preserved both endpoint certificates; uninstall removed
+the credentials and restored standard Vencord. Reinstallation generated new
+credentials. Dev3 passed 247 tests (95% application coverage) and all ten
+packaged runtime acceptance checks in manual update mode. Renewal across actual
+expiry remains covered by automated tests rather than elapsed-time live testing.
+The tagged dev3 release was published after native evidence review and archive
+verification.
 
 The published bundled-runtime release's historical validation and acceptance
 records are retained in the [v0.1.0.dev1 specification](https://github.com/caminashell/vencoverlay/blob/v0.1.0.dev1/docs/technical-specification.md)
@@ -607,7 +705,7 @@ Individual Fedora RPM rebuilds have not been tested.
 | Area | Remaining limitations |
 |---|---|
 | Window integration | Alternate scaling, monitor layouts and desktop sessions remain unverified. |
-| Webcam and screen share | Simulated tests only for camera capture; live webcam capture deferred; stream video not implemented. |
+| Screen sharing | Host accepted regression behaviour and 30-minute playback; native RSS growth, variable 30 FPS delivery, controlled game impact and premium quality remain open (see [performance validation](performance-validation.md)). |
 | Other targets | Native Discord, Vesktop, per-user Flatpak, other distributions and Windows remain unvalidated; Windows backend absent. |
 | Recovery | Explicit repair is supported; no independent crash restart, automatic Flatpak repatch or installation crash journal. |
 | Security and release | TLS 1.3 with mutual authentication; same-user access, host-execution permission, denial of service and interrupted credential rotation remain limitations. Release checksums are unsigned. Final build-specific notice/source review and tagged secure release acceptance remain required. |
@@ -615,7 +713,7 @@ Individual Fedora RPM rebuilds have not been tested.
 The original A4 30-second samples of both Nuitka processes measured average CPU
 1.53% idle, 13.70% with eight voice participants and 6.95% during fullscreen
 voice use, with average PSS around 67 MiB. These are percentages of one logical
-CPU, not controlled benchmarks; they exclude webcam, Discord and compositor
+CPU, not controlled benchmarks; they exclude video capture, Discord and compositor
 costs and do not establish long-term memory behaviour. These measurements predate TLS; they are historical context, not evidence of
 secure-transport performance.
 

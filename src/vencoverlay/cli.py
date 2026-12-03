@@ -13,7 +13,7 @@ def main() -> int:
     """Parse command-line arguments and dispatch the application."""
     parser = argparse.ArgumentParser(
         prog="vencoverlay",
-        description="A transparent Discord voice and webcam overlay for games.",
+        description="A transparent Discord voice and screen-sharing overlay for games.",
         allow_abbrev=False,
     )
     parser.add_argument(

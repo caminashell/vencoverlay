@@ -10,6 +10,7 @@ from vencoverlay.protocol import (
     Preferences,
     SpeakingMessage,
     StateMessage,
+    StreamState,
     ToastMessage,
 )
 
@@ -45,8 +46,9 @@ class OverlayState:
         self._clock = clock
         self._last_tick = clock()
         self.channel: Channel | None = None
+        self.stream: StreamState | None = None
         self.preferences = Preferences(
-            "top-left", 1.0, 0.85, "#30d158", "discord", "always", "large", False, True, 280
+            "top-left", 1.0, 0.85, "#30d158", "discord", "always", "large", False
         )
         self.people: dict[str, AnimatedParticipant] = {}
         self.toasts: list[ActiveToast] = []
@@ -61,6 +63,7 @@ class OverlayState:
 
     def disconnect(self) -> None:
         self.channel = None
+        self.stream = None
         self.people.clear()
         self.toasts.clear()
 
@@ -84,6 +87,12 @@ class OverlayState:
                     person.last_spoke = now
                 people[user.id] = person
             self.people = people
+            self.stream = None
+            stream = message.stream
+            if stream is not None and stream.id not in people:
+                owner = people.get(stream.owner)
+                if owner is not None and owner.data.live and not owner.data.me:
+                    self.stream = stream
         elif isinstance(message, SpeakingMessage):
             person = self.people.get(message.id)
             if person is not None:
@@ -98,7 +107,6 @@ class OverlayState:
         return (
             not self.preferences.only_speaking
             or person.data.speaking
-            or person.data.video
             or (person.last_spoke is not None and now - person.last_spoke < SPEAKING_HOLD_SECONDS)
         )
 

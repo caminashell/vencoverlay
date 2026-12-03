@@ -65,6 +65,13 @@ stage_plugin() {
         || die 'Unexpected userplugins in managed checkout.'
     rm -rf -- "$target"
     cp -r -- "$PLUGIN" "$target"
+    python3 - "$target" <<'PYTHON'
+import sys
+from pathlib import Path
+from scripts.artifacts import stamp_plugin_version
+
+stamp_plugin_version(Path("pyproject.toml"), Path(sys.argv[1]))
+PYTHON
 }
 lint_plugin() {
     local files=()
@@ -112,12 +119,12 @@ check_ready
 stage_plugin
 cd "$CHECKOUT"
 case "$mode" in
-    --typecheck) node_modules/.bin/tsc --noEmit;;
+    --typecheck) python3 "$ROOT/scripts/plugin_modal.py" node_modules/.bin/tsc --noEmit;;
     --lint) lint_plugin;;
     --build)
-        node_modules/.bin/tsc --noEmit
+        python3 "$ROOT/scripts/plugin_modal.py" node_modules/.bin/tsc --noEmit
         lint_plugin
         node "$ROOT/scripts/source-build.mjs"
-        pnpm build
+        python3 "$ROOT/scripts/plugin_modal.py" pnpm build
         printf 'Local Vencord build: %s/dist\n' "$CHECKOUT";;
 esac

@@ -17,10 +17,15 @@ from typing import Protocol, cast
 from vencoverlay.config import Configuration
 from vencoverlay.image_decode import Pixbuf
 from vencoverlay.overlay_state import TOAST_LIFETIME_SECONDS, AnimatedParticipant, OverlayState
-from vencoverlay.protocol import Channel, Participant
+from vencoverlay.protocol import Channel, Participant, StreamState, ToastMessage
 
 RGB = tuple[float, float, float]
 RGBA = tuple[float, float, float, float]
+
+
+def toast_labels(message: ToastMessage) -> tuple[str, str]:
+    action = "joined" if message.kind == "join" else "left"
+    return message.text.removesuffix(f" {action}"), f"{action.capitalize()} voice channel"
 
 
 class _Pattern(Protocol):
@@ -65,7 +70,6 @@ class TextLayout(Protocol):
     def set_text(self, text: str, length: int) -> None: ...
     def set_ellipsize(self, mode: object) -> None: ...
     def set_width(self, width: int) -> None: ...
-    def set_alignment(self, alignment: object) -> None: ...
     def get_pixel_size(self) -> tuple[int, int]: ...
 
 
@@ -85,15 +89,10 @@ class _Ellipsize(Protocol):
     END: object
 
 
-class _Alignment(Protocol):
-    CENTER: object
-
-
 class _Pango(Protocol):
     SCALE: int
     Weight: _Weights
     EllipsizeMode: _Ellipsize
-    Alignment: _Alignment
 
     def FontDescription(self, family: str) -> _FontDescription: ...
 
@@ -174,8 +173,8 @@ def name_color(name: str) -> RGB:
     return colorsys.hsv_to_rgb((h % 360) / 360, 0.45, 0.75)
 
 
-def frame_ratio(frame: Pixbuf | None) -> float:
-    return frame.get_height() / frame.get_width() if frame is not None else 9 / 16
+def frame_ratio(frame: Pixbuf) -> float:
+    return frame.get_height() / frame.get_width()
 
 
 def block_origin(
@@ -209,17 +208,17 @@ class OverlayRenderer:
         self.avatar = avatar
         self.frame = frame
         self.clock = clock
+        self._label_stream: StreamState | None = None
+        self._label_started = 0.0
+        self._label_alpha = 0.0
         self.native = native if native is not None else DrawingAPI.load()
 
-    def participants(self) -> tuple[list[AnimatedParticipant], list[AnimatedParticipant]]:
-        ordered = self.state.people.values()
-        people = [p for p in ordered if p.alpha > 0.01]
-        cams = [p for p in ordered if p.data.video and self.state.preferences.show_webcams]
-        return people, cams
+    def participants(self) -> list[AnimatedParticipant]:
+        return [p for p in self.state.people.values() if p.alpha > 0.01]
 
     @property
     def needs_continuous_redraw(self) -> bool:
-        """The Mac header pulse changes even after speaking glow has settled."""
+        """Redraw while the Mac header pulses."""
         return (
             self.state.visible
             and self.state.preferences.style == "mac"
@@ -353,17 +352,6 @@ class OverlayRenderer:
         cr.line_to(x + s * 0.88, y + s * 0.92)
         cr.stroke()
 
-    def icon_cam(self, cr: CairoContext, x: float, y: float, s: float, rgba: RGBA) -> None:
-        cr.new_path()
-        cr.set_source_rgba(*rgba)
-        rounded(cr, x + s * 0.05, y + s * 0.25, s * 0.62, s * 0.5, s * 0.1)
-        cr.fill()
-        cr.move_to(x + s * 0.7, y + s * 0.5)
-        cr.line_to(x + s * 0.95, y + s * 0.3)
-        cr.line_to(x + s * 0.95, y + s * 0.7)
-        cr.close_path()
-        cr.fill()
-
     def badge(
         self, cr: CairoContext, x: float, y: float, text: str, s: float, rgba: RGB, alpha: float
     ) -> float:
@@ -393,7 +381,134 @@ class OverlayRenderer:
             self.draw_discord(cr, width, height, now)
         else:
             self.draw_mac(cr, width, height, channel, now)
+        if self.state.preferences.position != self.state.preferences.stream_position:
+            self.draw_stream(cr, width, height)
         cr.new_path()
+
+    def stream_geometry(
+        self, width: int, height: int, frame: Pixbuf, voice_height: float
+    ) -> tuple[float, float, float, float, tuple[float, float] | None] | None:
+        sc = float(self.state.preferences.scale)
+        margin = self.config.margin
+        w = min(self.state.preferences.stream_width * sc, width - 2 * margin)
+        h = w * frame_ratio(frame)
+        if h > height - 2 * margin:
+            h = height - 2 * margin
+            w = h / frame_ratio(frame)
+        if w <= 0 or h <= 0:
+            return None
+        position = self.state.preferences.stream_position
+        x, y = block_origin(position, width, height, w, h, margin)
+        voice_area = None
+        if position == self.state.preferences.position and voice_height > 0:
+            gap = min(12 * sc, voice_height, max(0, height - 2 * margin - h))
+            available = min(voice_height, max(0, height - 2 * margin - h - gap))
+            _, start = block_origin(position, width, height, w, h + gap + available, margin)
+            if self.state.preferences.stream_list_position == "above":
+                y = start + available + gap
+                voice_area = (start, available)
+            else:
+                y = start
+                voice_area = (y + h + gap, available)
+        return x, y, w, h, voice_area
+
+    def mac_header_alpha(self, people: list[AnimatedParticipant]) -> float:
+        stream = self.state.stream
+        if (
+            self.state.preferences.only_speaking
+            and self.state.preferences.position == self.state.preferences.stream_position
+            and stream is not None
+            and stream.owner in self.state.people
+            and self.frame(stream.id) is not None
+        ):
+            return max((p.alpha for p in people), default=0.0)
+        return 1.0
+
+    def voice_height(self, people: list[AnimatedParticipant]) -> float:
+        sc = self.state.preferences.scale
+        if self.state.preferences.style == "discord":
+            av = 32 if self.state.preferences.avatar_size == "large" else 24
+            return sum((av * sc + 8 * sc) * p.alpha for p in people)
+        return (
+            (34 * sc + 6 * sc) * self.mac_header_alpha(people)
+            + sum((42 * sc + 6 * sc) * p.alpha for p in people)
+            + len(self.state.toasts) * (48 * sc + 6 * sc)
+        )
+
+    def video_geometry(self, width: int, height: int) -> tuple[int, int, int, int] | None:
+        stream = self.state.stream
+        if not self.state.visible or stream is None or stream.owner not in self.state.people:
+            return None
+        frame = self.frame(stream.id)
+        if frame is None:
+            return None
+        voice_height = (
+            self.voice_height(self.participants())
+            if self.state.preferences.position == self.state.preferences.stream_position
+            else 0.0
+        )
+        geometry = self.stream_geometry(width, height, frame, voice_height)
+        if geometry is None:
+            return None
+        x, y, w, h, _ = geometry
+        return round(x), round(y), max(1, round(w)), max(1, round(h))
+
+    def _advance_label(self, stream: StreamState) -> None:
+        now = self.clock()
+        if stream != self._label_stream:
+            self._label_stream = stream
+            self._label_started = now
+        self._label_alpha = max(0.0, 1.0 - (now - self._label_started) / 15.0)
+
+    def update_video_label(self) -> bool:
+        previous = self._label_alpha
+        stream = self.state.stream
+        if (
+            not self.state.visible
+            or stream is None
+            or stream.owner not in self.state.people
+            or self.frame(stream.id) is None
+        ):
+            self._label_stream = None
+            self._label_alpha = 0.0
+        else:
+            self._advance_label(stream)
+        return previous != self._label_alpha
+
+    def draw_video_decoration(self, cr: CairoContext, width: int, height: int) -> None:
+        stream = self.state.stream
+        if stream is None or self.frame(stream.id) is None:
+            return
+        person = self.state.people.get(stream.owner)
+        if person is None:
+            return
+        self.draw_stream_decoration(
+            cr,
+            person,
+            0,
+            0,
+            width,
+            height,
+            self.state.preferences.scale,
+            label=person.data.name,
+            label_alpha=self._label_alpha,
+        )
+
+    def draw_stream(
+        self, cr: CairoContext, width: int, height: int, voice_height: float = 0
+    ) -> tuple[float, float] | None:
+        stream = self.state.stream
+        if stream is None or stream.owner not in self.state.people:
+            return None
+        frame = self.frame(stream.id)
+        if frame is None:
+            return None
+        geometry = self.stream_geometry(width, height, frame, voice_height)
+        if geometry is None:
+            return None
+        x, y, w, h, voice_area = geometry
+        self.draw_stream_shadow(cr, x, y, w, h, self.state.preferences.scale)
+        return voice_area
 
     def draw_mac(
         self, cr: CairoContext, width: int, height: int, channel: Channel, now: float
@@ -404,22 +519,31 @@ class OverlayRenderer:
         row_h = 42 * sc
         gap = 6 * sc
         header_h = 34 * sc
-        cam_w = float(self.state.preferences.webcam_width) * sc
 
-        people, cams = self.participants()
+        people = self.participants()
 
-        # Measure first so the whole block can sit in any corner.
-        h_list = header_h + gap + sum((row_h + gap) * p.alpha for p in people)
-        cam_frames = [self.frame(p.data.id) for p in cams]
-        cam_heights = [cam_w * frame_ratio(frame) for frame in cam_frames]
-        h_cams = sum(h + gap for h in cam_heights)
-        h_toasts = len(self.state.toasts) * (34 * sc + gap)
-        total_h = h_toasts + h_list + (gap * 2 + h_cams if cams else 0)
-        total_w = max(listw, cam_w if cams else 0)
+        header_alpha = self.mac_header_alpha(people)
+        header_extent = (header_h + gap) * header_alpha
+        total_h = self.voice_height(people)
+        total_w = listw
 
         pos = self.state.preferences.position
         x0, y = block_origin(pos, width, height, total_w, total_h, margin)
         right = "right" in pos
+        voice_area = (
+            self.draw_stream(cr, width, height, total_h)
+            if pos == self.state.preferences.stream_position
+            else None
+        )
+        clipped = False
+        if voice_area is not None:
+            y, available = voice_area
+            if available < total_h:
+                clipped = True
+                cr.save()
+                cr.new_path()
+                cr.rectangle(0, y, width, available)
+                cr.clip()
 
         # toasts
         for t in self.state.toasts:
@@ -431,51 +555,74 @@ class OverlayRenderer:
                 + (total_w - tw if right else 0)
                 + (1 - min(1, age * 5)) * (-20 if not right else 20)
             )
-            th = 34 * sc
+            th = 48 * sc
             self.glass(cr, tx, y, tw, th, th / 2, a)
             dot = (0.19, 0.82, 0.35) if t.message.kind == "join" else (1, 0.27, 0.23)
             cr.new_path()
             cr.arc(tx + 14 * sc, y + th / 2, 4 * sc, 0, 2 * math.pi)
             cr.set_source_rgba(*dot, a)
             cr.fill()
-            lay = self.layout_text(cr, t.message.text, 13 * sc)
-            lay.set_width(int((tw - 34 * sc) * self.native.pango.SCALE))
-            _, lh = lay.get_pixel_size()
-            cr.move_to(tx + 26 * sc, y + (th - lh) / 2)
+            name, action = toast_labels(t.message)
+            title = self.layout_text(cr, name, 13 * sc)
+            sub = self.layout_text(cr, action, 11 * sc, self.native.pango.Weight.NORMAL)
+            for layout in (title, sub):
+                layout.set_width(int((tw - 34 * sc) * self.native.pango.SCALE))
+            _, title_h = title.get_pixel_size()
+            _, sub_h = sub.get_pixel_size()
+            ty = y + (th - title_h - sub_h) / 2
+            cr.move_to(tx + 26 * sc, ty)
             cr.set_source_rgba(1, 1, 1, a)
-            self.native.pangocairo.show_layout(cr, lay)
+            self.native.pangocairo.show_layout(cr, title)
+            cr.move_to(tx + 26 * sc, ty + title_h)
+            cr.set_source_rgba(0.71, 0.73, 0.76, a)
+            self.native.pangocairo.show_layout(cr, sub)
             y += th + gap
 
         lx = x0 + (total_w - listw if right else 0)
 
-        # header pill
-        self.glass(cr, lx, y, listw, header_h, header_h / 2)
         accent = hex_rgb(self.state.preferences.accent)
-        anyone = any(p.data.speaking for p in self.state.people.values())
-        pulse = 0.55 + 0.45 * math.sin(now * 4) if anyone else 1
-        cr.arc(lx + 16 * sc, y + header_h / 2, 4.5 * sc, 0, 2 * math.pi)
-        cr.set_source_rgba(*accent, pulse)
-        cr.fill()
-        title = channel.name or "Voice"
-        lay = self.layout_text(cr, title, 13.5 * sc, self.native.pango.Weight.BOLD)
-        count = self.layout_text(
-            cr, str(len(self.state.people)), 12 * sc, self.native.pango.Weight.SEMIBOLD
-        )
-        cw, ch = count.get_pixel_size()
-        lay.set_width(int((listw - 52 * sc - cw) * self.native.pango.SCALE))
-        _, lh = lay.get_pixel_size()
-        cr.move_to(lx + 28 * sc, y + (header_h - lh) / 2)
-        cr.set_source_rgba(1, 1, 1, 0.95)
-        self.native.pangocairo.show_layout(cr, lay)
-        cr.move_to(lx + listw - 14 * sc - cw, y + (header_h - ch) / 2)
-        cr.set_source_rgba(1, 1, 1, 0.55)
-        self.native.pangocairo.show_layout(cr, count)
-        y += header_h + gap
+        if header_alpha > 0:
+            if header_alpha < 1.0:
+                cr.save()
+                anchor_x = lx + listw if right else lx
+                cr.translate(anchor_x, y)
+                cr.scale(header_alpha, header_alpha)
+                cr.translate(-anchor_x, -y)
+            self.glass(cr, lx, y, listw, header_h, header_h / 2, header_alpha)
+            anyone = any(p.data.speaking for p in self.state.people.values())
+            pulse = 0.55 + 0.45 * math.sin(now * 4) if anyone else 1
+            cr.arc(lx + 16 * sc, y + header_h / 2, 4.5 * sc, 0, 2 * math.pi)
+            cr.set_source_rgba(*accent, pulse * header_alpha)
+            cr.fill()
+            title = channel.name or "Voice"
+            lay = self.layout_text(cr, title, 13.5 * sc, self.native.pango.Weight.BOLD)
+            count = self.layout_text(
+                cr, str(len(self.state.people)), 12 * sc, self.native.pango.Weight.SEMIBOLD
+            )
+            cw, ch = count.get_pixel_size()
+            lay.set_width(int((listw - 52 * sc - cw) * self.native.pango.SCALE))
+            _, lh = lay.get_pixel_size()
+            cr.move_to(lx + 28 * sc, y + (header_h - lh) / 2)
+            cr.set_source_rgba(1, 1, 1, 0.95 * header_alpha)
+            self.native.pangocairo.show_layout(cr, lay)
+            cr.move_to(lx + listw - 14 * sc - cw, y + (header_h - ch) / 2)
+            cr.set_source_rgba(1, 1, 1, 0.55 * header_alpha)
+            self.native.pangocairo.show_layout(cr, count)
+            if header_alpha < 1.0:
+                cr.restore()
+        y += header_extent
 
         # people
         for p in people:
             a = p.alpha
             rh = row_h
+            expanding = voice_area is not None and a < 1.0
+            if expanding:
+                cr.save()
+                anchor_x = lx + listw if right else lx
+                cr.translate(anchor_x, y)
+                cr.scale(a, a)
+                cr.translate(-anchor_x, -y)
             self.glass(cr, lx, y, listw, rh, 13 * sc, a)
             if p.glow > 0.01:
                 rounded(cr, lx, y, listw, rh, 13 * sc)
@@ -489,7 +636,6 @@ class OverlayRenderer:
             ix = lx + listw - 10 * sc
             isz = 16 * sc
             red = (1, 0.27, 0.23, a)
-            grey = (1, 1, 1, 0.75 * a)
             if p.data.deaf:
                 ix -= isz
                 self.icon_deaf(cr, ix, y + (rh - isz) / 2, isz, red)
@@ -497,10 +643,6 @@ class OverlayRenderer:
             elif p.data.mute:
                 ix -= isz
                 self.icon_mic_off(cr, ix, y + (rh - isz) / 2, isz, red)
-                ix -= 5 * sc
-            if p.data.video:
-                ix -= isz
-                self.icon_cam(cr, ix, y + (rh - isz) / 2, isz, grey)
                 ix -= 5 * sc
             if p.data.live:
                 bw = self.badge(cr, ix, y + (rh - 16 * sc) / 2, "LIVE", 16 * sc, (1, 0.23, 0.19), a)
@@ -514,15 +656,12 @@ class OverlayRenderer:
             cr.move_to(name_x, y + (rh - lh) / 2)
             cr.set_source_rgba(1, 1, 1, a * (0.5 + 0.5 * p.glow))
             self.native.pangocairo.show_layout(cr, lay)
+            if expanding:
+                cr.restore()
             y += (rh + gap) * a
 
-        # webcams
-        if cams:
-            y += gap
-            cx0 = x0 + (total_w - cam_w if right else 0)
-            for p, ch_, frame in zip(cams, cam_heights, cam_frames, strict=True):
-                self.draw_cam(cr, p, cx0, y, cam_w, ch_, sc, frame)
-                y += ch_ + gap
+        if clipped:
+            cr.restore()
 
     def draw_discord(self, cr: CairoContext, width: int, height: int, now: float) -> None:
         """Looks like Discord's own in-game overlay: round avatars with a green
@@ -532,11 +671,10 @@ class OverlayRenderer:
         av = (32 if self.state.preferences.avatar_size == "large" else 24) * sc
         gap = 8 * sc
         names = self.state.preferences.show_names
-        cam_w = float(self.state.preferences.webcam_width) * sc
         red = (0.95, 0.25, 0.26)
         op = self.state.preferences.opacity
 
-        people, cams = self.participants()
+        people = self.participants()
 
         def label_alpha(p: AnimatedParticipant) -> float:
             if names == "never":
@@ -560,21 +698,38 @@ class OverlayRenderer:
             list_width = max(
                 list_width, av + 8 * sc + (lw if label_alpha(p) > 0 or names != "never" else 0)
             )
-        cam_frames = [self.frame(p.data.id) for p in cams]
-        cam_heights = [cam_w * frame_ratio(frame) for frame in cam_frames]
-        list_h = sum((av + gap) * p.alpha for p in people)
-        cams_h = sum(h + gap for h in cam_heights)
-        total_h = list_h + (gap + cams_h if cams else 0)
-        total_w = max(list_width, cam_w if cams else 0)
+        total_h = self.voice_height(people)
+        total_w = list_width
 
         pos = self.state.preferences.position
         right = "right" in pos
         x0, y = block_origin(pos, width, height, total_w, total_h, margin)
+        voice_area = (
+            self.draw_stream(cr, width, height, total_h)
+            if pos == self.state.preferences.stream_position
+            else None
+        )
+        clipped = False
+        if voice_area is not None:
+            y, available = voice_area
+            if available < total_h:
+                clipped = True
+                cr.save()
+                cr.new_path()
+                cr.rectangle(0, y, width, available)
+                cr.clip()
 
         for p, lay, tw, th, icon, lw in rows:
             a = p.alpha
             # mirrored on the right side, like Discord
             ax = x0 + total_w - av if right else x0
+            expanding = voice_area is not None and a < 1.0
+            if expanding:
+                cr.save()
+                anchor_x = ax + av if right else ax
+                cr.translate(anchor_x, y)
+                cr.scale(a, a)
+                cr.translate(-anchor_x, -y)
             self.draw_avatar(cr, p, ax + av / 2, y + av / 2, av / 2, a)
             if names == "never" and icon:
                 # small red badge on the avatar instead of a label
@@ -615,15 +770,12 @@ class OverlayRenderer:
                         (0.95, 0.25, 0.26),
                         la,
                     )
+            if expanding:
+                cr.restore()
             y += (av + gap) * a
 
-        if cams:
-            y += gap
-            cx0 = x0 + (total_w - cam_w if right else 0)
-            for p, ch_, frame in zip(cams, cam_heights, cam_frames, strict=True):
-                self.draw_cam(cr, p, cx0, y, cam_w, ch_, sc, frame)
-                y += ch_ + gap
-
+        if clipped:
+            cr.restore()
         self.draw_discord_toasts(cr, sc, now, width, height)
 
     def draw_discord_toasts(
@@ -645,29 +797,24 @@ class OverlayRenderer:
             rounded(cr, x, y, w, h, 8 * sc)
             cr.set_source_rgba(0.17, 0.18, 0.19, 0.96 * a)
             cr.fill()
+            name, action = toast_labels(t.message)
             fake = AnimatedParticipant(
                 Participant(
                     id="toast",
-                    name=t.message.text.split(" ")[0],
+                    name=name,
                     avatar=t.message.avatar,
                     me=False,
                     speaking=False,
                     mute=False,
                     deaf=False,
                     server_muted=False,
-                    video=False,
                     live=False,
                 )
             )
             self.draw_avatar(cr, fake, x + 12 * sc + 16 * sc, y + h / 2, 16 * sc, a)
-            title = self.layout_text(cr, t.message.text, 14 * sc, self.native.pango.Weight.SEMIBOLD)
+            title = self.layout_text(cr, name, 14 * sc, self.native.pango.Weight.SEMIBOLD)
             title.set_width(int((w - 70 * sc) * self.native.pango.SCALE))
-            sub = self.layout_text(
-                cr,
-                "Voice channel" if t.message.kind in ("join", "leave") else "",
-                12 * sc,
-                self.native.pango.Weight.NORMAL,
-            )
+            sub = self.layout_text(cr, action, 12 * sc, self.native.pango.Weight.NORMAL)
             _, th = title.get_pixel_size()
             _, sh = sub.get_pixel_size()
             ty = y + (h - th - sh) / 2
@@ -679,7 +826,20 @@ class OverlayRenderer:
             self.native.pangocairo.show_layout(cr, sub)
             y -= h + 8 * sc
 
-    def draw_cam(
+    def stream_corner_radius(self, scale: float) -> float:
+        return (8 if self.state.preferences.style == "discord" else 16) * scale
+
+    def draw_stream_shadow(
+        self, cr: CairoContext, x: float, y: float, w: float, h: float, sc: float
+    ) -> None:
+        r = self.stream_corner_radius(sc)
+        opacity = self.state.preferences.stream_opacity
+        for i in range(8, 0, -1):
+            rounded(cr, x - i, y - i + 4, w + 2 * i, h + 2 * i, r + i)
+            cr.set_source_rgba(0, 0, 0, 0.03 * opacity)
+            cr.fill()
+
+    def draw_stream_decoration(
         self,
         cr: CairoContext,
         p: AnimatedParticipant,
@@ -688,84 +848,46 @@ class OverlayRenderer:
         w: float,
         h: float,
         sc: float,
-        frame: Pixbuf | None,
+        *,
+        label: str,
+        label_alpha: float,
     ) -> None:
         discord = self.state.preferences.style == "discord"
-        r = (8 if discord else 16) * sc
+        opacity = self.state.preferences.stream_opacity
         accent = hex_rgb(self.state.preferences.accent)
-        for i in range(8, 0, -1):
-            rounded(cr, x - i, y - i + 4, w + 2 * i, h + 2 * i, r + i)
-            cr.set_source_rgba(0, 0, 0, 0.03)
+        if label_alpha > 0:
+            # name pill
+            lay = self.layout_text(cr, label, 12 * sc)
+            lay.set_width(int((w * 0.7) * self.native.pango.SCALE))
+            tw, th = lay.get_pixel_size()
+            icon = 14 * sc if (p.data.mute or p.data.deaf) else 0
+            pw = tw + 20 * sc + (icon + 4 * sc if icon else 0)
+            ph = th + 10 * sc
+            px, py = x + 10 * sc, y + h - ph - 10 * sc
+            rounded(cr, px, py, pw, ph, 4 * sc if discord else ph / 2)
+            label_opacity = 0.4
+            cr.set_source_rgba(0, 0, 0, label_opacity * label_alpha)
             cr.fill()
-        cr.save()
-        rounded(cr, x, y, w, h, r)
-        cr.clip()
-        if frame is not None:
-            pix = frame
-            s = max(w / pix.get_width(), h / pix.get_height())
-            cr.save()
-            cr.translate(x + (w - pix.get_width() * s) / 2, y + (h - pix.get_height() * s) / 2)
-            cr.scale(s, s)
-            self.native.gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
-            cr.get_source().set_filter(self.native.cairo.FILTER_GOOD)
-            cr.paint()
-            cr.restore()
-        else:
-            cr.set_source_rgba(0.12, 0.12, 0.14, self.state.preferences.opacity)
-            cr.paint()
-            rad = min(w, h) * 0.16
-            self.draw_avatar(cr, p, x + w / 2, y + h * 0.36, rad, 1)
-            hint = self.layout_text(
-                cr,
-                "Open the call view in Discord to see this cam",
-                11 * sc,
-                self.native.pango.Weight.NORMAL,
-            )
-            hint.set_width(int((w - 20 * sc) * self.native.pango.SCALE))
-            hint.set_alignment(self.native.pango.Alignment.CENTER)
-            cr.move_to(x + 10 * sc, y + h * 0.36 + rad + 6 * sc)
-            cr.set_source_rgba(1, 1, 1, 0.55)
-            self.native.pangocairo.show_layout(cr, hint)
-        # bottom fade so the name is readable on any video
-        grad = self.native.cairo.LinearGradient(0, y + h * 0.6, 0, y + h)
-        grad.add_color_stop_rgba(0, 0, 0, 0, 0)
-        grad.add_color_stop_rgba(1, 0, 0, 0, 0.55)
-        cr.rectangle(x, y, w, h)
-        cr.set_source(grad)
-        cr.fill()
-        cr.restore()
-
-        # name pill
-        lay = self.layout_text(cr, p.data.name, 12 * sc)
-        lay.set_width(int((w * 0.7) * self.native.pango.SCALE))
-        tw, th = lay.get_pixel_size()
-        icon = 14 * sc if (p.data.mute or p.data.deaf) else 0
-        pw = tw + 20 * sc + (icon + 4 * sc if icon else 0)
-        ph = th + 10 * sc
-        px, py = x + 10 * sc, y + h - ph - 10 * sc
-        rounded(cr, px, py, pw, ph, 4 * sc if discord else ph / 2)
-        cr.set_source_rgba(0, 0, 0, 0.6 if discord else 0.45)
-        cr.fill()
-        tx = px + 10 * sc
-        if icon:
-            red = (1, 0.27, 0.23, 1)
-            (self.icon_deaf if p.data.deaf else self.icon_mic_off)(
-                cr, tx, py + (ph - icon) / 2, icon, red
-            )
-            tx += icon + 4 * sc
-        cr.move_to(tx, py + 5 * sc)
-        cr.set_source_rgba(1, 1, 1, 1)
-        self.native.pangocairo.show_layout(cr, lay)
+            tx = px + 10 * sc
+            if icon:
+                red = (1, 0.27, 0.23, label_alpha)
+                (self.icon_deaf if p.data.deaf else self.icon_mic_off)(
+                    cr, tx, py + (ph - icon) / 2, icon, red
+                )
+                tx += icon + 4 * sc
+            cr.move_to(tx, py + 5 * sc)
+            cr.set_source_rgba(1, 1, 1, label_alpha)
+            self.native.pangocairo.show_layout(cr, lay)
 
         # border + speaking glow
-        rounded(cr, x, y, w, h, r)
+        rounded(cr, x + 1, y + 1, max(0, w - 2), max(0, h - 2), self.stream_corner_radius(sc) - 1)
         if p.glow > 0.01:
-            cr.set_source_rgba(*accent, p.glow)
+            cr.set_source_rgba(*accent, p.glow * opacity)
             cr.set_line_width((2.5 if discord else 3) * sc)
         elif discord:
-            cr.set_source_rgba(0, 0, 0, 0.3)
+            cr.set_source_rgba(0, 0, 0, 0.3 * opacity)
             cr.set_line_width(1)
         else:
-            cr.set_source_rgba(1, 1, 1, 0.14)
+            cr.set_source_rgba(1, 1, 1, 0.14 * opacity)
             cr.set_line_width(1)
         cr.stroke()

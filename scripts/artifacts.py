@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import re
+import tomllib
 import zipfile
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import cast
 
 
@@ -66,3 +68,17 @@ def read_archive(archive: zipfile.ZipFile) -> dict[str, bytes]:
             f"Symlink archive entry: {info.filename}",
         )
     return {info.filename: archive.read(info) for info in archive.infolist() if not info.is_dir()}
+
+
+def stamp_plugin_version(project: Path, target: Path) -> None:
+    with project.open("rb") as stream:
+        version = string(object_dict(tomllib.load(stream)["project"])["version"])
+    require(
+        re.fullmatch(r"[0-9][0-9A-Za-z.+!-]{0,63}", version) is not None,
+        "Invalid plugin version",
+    )
+    index = target / "index.ts"
+    source = index.read_text(encoding="utf-8")
+    marker = "__VENCOVERLAY_VERSION__"
+    require(source.count(marker) == 1, "Expected one plugin version marker")
+    index.write_text(source.replace(marker, version), encoding="utf-8")

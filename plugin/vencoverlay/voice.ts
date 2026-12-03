@@ -16,7 +16,6 @@ interface Member {
     mute: boolean;
     deaf: boolean;
     serverMuted: boolean;
-    video: boolean;
     live: boolean;
 }
 
@@ -67,7 +66,6 @@ export class VoiceTracker {
                 mute: value.mute === true || value.selfMute === true || value.suppress === true,
                 deaf: value.deaf === true || value.selfDeaf === true,
                 serverMuted: value.mute === true || value.deaf === true,
-                video: value.selfVideo === true,
                 live: value.selfStream === true,
             });
         }
@@ -80,7 +78,7 @@ export class VoiceTracker {
         const sameChannel = this.channel?.id === channel.id && this.self === self;
         const changed = !sameChannel || next.size !== this.members.size || [...next.values()].some(member => {
             const previous = this.members.get(member.id);
-            return !previous || previous.video !== member.video;
+            return !previous || previous.live !== member.live;
         });
         if (!sameChannel) {
             this.speaking.clear();
@@ -107,6 +105,10 @@ export class VoiceTracker {
         return toasts;
     }
 
+    isSharing(id: string): boolean {
+        return this.members.get(id)?.live === true;
+    }
+
     hasMember(id: string): boolean {
         return this.members.has(id);
     }
@@ -119,7 +121,7 @@ export class VoiceTracker {
         return { t: "speaking", id, on };
     }
 
-    snapshot(config: Preferences, guildId: string | null, showSelf: boolean, showOwnWebcam: boolean): StateMessage {
+    snapshot(config: Preferences, guildId: string | null, showSelf: boolean): StateMessage {
         const users: Participant[] = [...this.members.values()]
             .filter(member => showSelf || member.id !== this.self)
             .map(member => {
@@ -132,17 +134,10 @@ export class VoiceTracker {
                     mute: member.mute,
                     deaf: member.deaf,
                     serverMuted: member.serverMuted,
-                    video: member.video && config.showWebcams && (!me || showOwnWebcam),
                     live: member.live,
                 };
             })
             .sort((a, b) => Number(b.me) - Number(a.me) || a.name.localeCompare(b.name));
         return { t: "state", channel: this.channel, users, config };
-    }
-
-    videoUsers(showSelf: boolean, showOwnWebcam: boolean): Set<string> {
-        return new Set([...this.members.values()]
-            .filter(member => member.video && (member.id !== this.self || (showSelf && showOwnWebcam)))
-            .map(member => member.id));
     }
 }
