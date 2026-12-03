@@ -1,6 +1,6 @@
 [project]
 name = "vencoverlay"
-version = "0.1.0.dev3"
+version = "0.1.0.dev4"
 description = "A transparent Discord voice and screen-sharing overlay for games."
 readme = "README.md"
 requires-python = ">=3.13"
