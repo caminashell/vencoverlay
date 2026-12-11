@@ -80,45 +80,10 @@ cleanup() {
 }
 trap cleanup EXIT
 "${runner[@]}" python -m scripts.native_artifacts snapshot "$stage/native-inputs.json"
-# Nuitka 4.3.5's GI plugin queries unversioned typelibs when generating
-# virtual modules. On hosts with GTK3 and GTK4, this can discover GTK4
-# dependencies even though the application requires GTK3 at runtime.
-# Use an isolated compiler copy; never patch the installed dependency.
-log 'Preparing version-pinned GTK3 compiler discovery'
-"${runner[@]}" python - "$stage/compiler" <<'PYTHON'
-from importlib.metadata import version
-from importlib.util import find_spec
-from pathlib import Path
-from shutil import copytree, ignore_patterns
-import sys
-
-if version("Nuitka") != "4.3.5":
-    raise SystemExit("Review the GTK3 GI workaround for this Nuitka version before building.")
-spec = find_spec("nuitka")
-if spec is None or spec.origin is None:
-    raise SystemExit("Cannot locate installed Nuitka package.")
-source = Path(spec.origin).parent
-local = Path(sys.argv[1]) / "nuitka"
-plugin = source / "plugins/standard/GiPlugin.py"
-text = plugin.read_text(encoding="utf-8")
-original = "Repository.require('%s', None)"
-if text.count(original) != 1:
-    raise SystemExit("Nuitka GI discovery implementation changed; review the GTK3 workaround.")
-versions = {
-    "Gtk": "3.0", "Gdk": "3.0", "GdkX11": "3.0", "GdkWayland": "3.0",
-    "GdkPixbuf": "2.0", "GLib": "2.0", "GObject": "2.0", "Gio": "2.0",
-    "Atk": "1.0", "Pango": "1.0", "PangoCairo": "1.0", "cairo": "1.0",
-    "GtkLayerShell": "0.1", "Gst": "1.0", "GstBase": "1.0", "GstVideo": "1.0",
-}
-replacement = "namespace = '%s'\nRepository.require(namespace, " + repr(versions) + ".get(namespace))"
-copytree(source, local, ignore=ignore_patterns("__pycache__", "*.pyc"))
-(local / "plugins/standard/GiPlugin.py").write_text(
-    text.replace(original, replacement), encoding="utf-8"
-)
-print("Prepared isolated Nuitka 4.3.5 with version-pinned GI discovery.")
-PYTHON
 log 'Building VencOverlay Linux onefile executable'
-"${runner[@]}" env PYTHONPATH="$stage/compiler" python -m nuitka --mode=onefile \
+"${runner[@]}" python -m nuitka --mode=onefile \
+    --gi-version=Gtk=3.0 \
+    --gi-version=Gdk=3.0 \
     --include-distribution-metadata=vencoverlay \
     --output-dir="$stage" --output-filename=vencoverlay \
     --report="$stage/compilation-report.xml" \

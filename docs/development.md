@@ -203,13 +203,11 @@ native build. Libraries outside the bundled payload remain system dependencies.
 The exact RPM rebuild workflow depends on the package; follow the Fedora package's spec
 and build dependencies. Preserve the matching modified sources if redistributing.
 
-Nuitka 4.3.5's source is in the companion `python/` directory. The isolated GI
-compiler modification is fully expressed in `build.sh`: it copies the compiler
-package and changes the unversioned `Repository.require` query to use the pinned
-GTK3 namespace versions. To rebuild with that source, use an additional local
-`nuitka = { path = "/absolute/path/to/nuitka-4.3.5" }` source entry and repeat the
-lock and setup steps. The script reapplies the documented modification and
-rejects incompatible compiler versions or changes to the expected patch site.
+The locked Nuitka source is included in the companion `python/` directory.
+To rebuild with modified compiler sources, add a local
+`nuitka = { path = "/absolute/path/to/nuitka-source" }` source entry and
+repeat the lock and setup steps. GTK3 namespace versions are selected
+using Nuitka's `--gi-version` compiler option.
 
 #### Verified modified-extension rebuild
 

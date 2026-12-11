@@ -43,10 +43,10 @@ Pycairo local-source packaging correction is documented in that procedure.
 The exact source RPMs permit corresponding Fedora libraries and introspection
 data to be rebuilt with modifications on a compatible system; individual RPM
 rebuilds have not been exercised by this test.
-The isolated Nuitka GI discovery change is expressed in `build.sh` and applied
-at build time to the locked Nuitka source; the original licence and runtime
-exception accompany the distribution. There is no requirement for permission
-from VencOverlay to rebuild, modify or debug library modifications.
+GTK3 namespace selection uses Nuitka's `--gi-version` option in `build.sh`.
+The original Nuitka licence and runtime exception accompany the distribution.
+There is no requirement for permission from VencOverlay to rebuild, modify
+or debug library modifications.
 
 ## Secure transport dependencies
 

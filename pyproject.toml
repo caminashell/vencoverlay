@@ -20,7 +20,9 @@ dev = [
     "pytest-cov",
     "ruff",
 ]
-build = ["nuitka"]
+build = [
+    "nuitka>=4.4.2,<4.5",
+]
 
 [project.scripts]
 vencoverlay = "vencoverlay.cli:main"

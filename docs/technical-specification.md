@@ -619,9 +619,9 @@ graphical testing. Python development targets 3.13+; the installer itself needs
 only host Python 3.11+. These are separate environments.
 
 `build.sh` uses Nuitka onefile to produce a verified, dynamically linked Linux
-executable at `dist/vencoverlay`. GTK3 drawing namespaces are pinned; an isolated
-Nuitka 4.3.5 workaround avoids GTK4 typelib discovery and the compilation report
-is checked. The build verifies CLI smoke checks before publication and records
+executable at `dist/vencoverlay`. GTK3 namespace versions are selected using
+Nuitka's `--gi-version` option and the compilation report is checked.
+The build verifies CLI smoke checks before publication and records
 `dist/vencoverlay-native.json`, including executable SHA-256, build host and libc
 identification, and hashes of native source/build inputs checked before and after
 compilation. Metadata is published last; interrupted pairs fail verification.
